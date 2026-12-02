@@ -1,14 +1,24 @@
-# CrimsonInstall field verification — post-condition checker.
+# CrimsonInstall field verification - post-condition checker.
 #
 # Run on a real Windows PC AFTER manually following docs/FIELD_VERIFICATION.md
 # (install with the GUI in the scope under test). This script checks the
-# post-conditions an install should have produced, then — only with
-# -Uninstall — runs the uninstaller and scans for residue. Every check is
+# post-conditions an install should have produced, then - only with
+# -Uninstall - runs the uninstaller and scans for residue. Every check is
 # logged PASS/FAIL-style to a log file (default: Desktop\crimson-verify.log).
+#
+# Pass -Installer <path to the Setup exe under test> (the SampleApp demo or
+# a packed project exe) and the post-condition core comes from the
+# installer's own built-in `--verify` command (files + CRC against the
+# embedded payload, uninstall registry key, Run entry, associations,
+# shortcuts). The script keeps the checks --verify cannot do: shortcut
+# target resolution, the uninstall shortcut, extra shortcuts, context
+# verbs, and the -Uninstall residue scan. Without -Installer the script
+# falls back to its own manual checks (as before v0.8.0).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 `
-#       -Program SampleApp -Scope user [-InstallDir <path>] [-Uninstall]
+#       -Program SampleApp -Scope user -Installer dist\CrimsonInstall-v<ver>-x64-Setup.exe
+#   ... -Uninstall   # also run the uninstaller and scan for residue
 #
 # Asset naming and the verify-then-report discipline follow the patterns in
 # SEAN's DevTools library (docs/08-packaging-seanpak.md,
@@ -18,13 +28,14 @@ param(
     [Parameter(Mandatory = $true)][string]$Program,
     [ValidateSet('user', 'system')][string]$Scope = 'user',
     [string]$InstallDir = '',
+    [string]$Installer = '',
     [switch]$Uninstall,
     [string]$LogFile = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'crimson-verify.log')
 )
 
 $results = New-Object System.Collections.Generic.List[string]
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
-    $line = '{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $(if ($Detail) { " — $Detail" } else { '' })
+    $line = '{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $(if ($Detail) { " - $Detail" } else { '' })
     $results.Add($line)
     Write-Host $line
 }
@@ -37,28 +48,77 @@ if (-not $InstallDir) {
     }
 }
 
-"=== CrimsonInstall field verification — $Program ($Scope) — $(Get-Date -Format s) ===" |
+"=== CrimsonInstall field verification - $Program ($Scope) - $(Get-Date -Format s) ===" |
     Out-File $LogFile -Encoding utf8
 
-# --- Files ---------------------------------------------------------------
-Check 'install dir exists' (Test-Path $InstallDir) $InstallDir
-$jsonPath = Join-Path $InstallDir 'install.json'
-Check 'install.json exists' (Test-Path $jsonPath)
+# --- Core post-conditions --------------------------------------------------
+# With -Installer: the built-in --verify does this phase (its JSON output is
+# one check per entry). Without it: the manual checks further below.
 $json = $null
-if (Test-Path $jsonPath) {
-    try { $json = Get-Content $jsonPath -Raw | ConvertFrom-Json } catch { }
-    Check 'install.json parses' ($null -ne $json)
-}
-if ($json) {
-    Check 'install.json program matches' ($json.program_name -eq $Program) $json.program_name
-    Check 'install.json scope matches' ($json.scope -eq $Scope) $json.scope
-    foreach ($f in $json.files) {
-        Check "payload file present: $f" (Test-Path (Join-Path $InstallDir $f))
+$verifyRan = $false
+if ($Installer) {
+    if (-not (Test-Path $Installer)) {
+        Check 'installer --verify ran' $false "installer not found: $Installer"
+    } else {
+        $out = & $Installer --verify --dir $InstallDir --json
+        $parsed = $null
+        try { $parsed = ($out -join "`n") | ConvertFrom-Json } catch { }
+        if ($null -eq $parsed -or -not $parsed.checks) {
+            Check 'installer --verify ran' $false 'no JSON report on stdout'
+        } else {
+            $verifyRan = $true
+            foreach ($c in $parsed.checks) {
+                $mark = if ($c.skipped) { 'SKIP' } elseif ($c.ok) { 'PASS' } else { 'FAIL' }
+                $line = '{0}  [{1}] {2}' -f $mark, $c.name, $c.detail
+                $results.Add($line)
+                Write-Host $line
+            }
+            Check '--verify summary' ($parsed.failed -eq 0) "$($parsed.passed) passed, $($parsed.failed) failed, $($parsed.skipped) skipped"
+        }
     }
 }
-Check 'Uninstall.exe present' (Test-Path (Join-Path $InstallDir 'Uninstall.exe'))
 
-# --- Shortcuts -------------------------------------------------------------
+if (-not $verifyRan) {
+    # Manual fallback: existence-level checks only (no CRC), as in
+    # versions before the built-in --verify existed.
+    Check 'install dir exists' (Test-Path $InstallDir) $InstallDir
+    $jsonPath = Join-Path $InstallDir 'install.json'
+    Check 'install.json exists' (Test-Path $jsonPath)
+    if (Test-Path $jsonPath) {
+        try { $json = Get-Content $jsonPath -Raw | ConvertFrom-Json } catch { }
+        Check 'install.json parses' ($null -ne $json)
+    }
+    if ($json) {
+        Check 'install.json program matches' ($json.program_name -eq $Program) $json.program_name
+        Check 'install.json scope matches' ($json.scope -eq $Scope) $json.scope
+        foreach ($f in $json.files) {
+            Check "payload file present: $f" (Test-Path (Join-Path $InstallDir $f))
+        }
+    }
+    Check 'Uninstall.exe present' (Test-Path (Join-Path $InstallDir 'Uninstall.exe'))
+
+    $root = if ($Scope -eq 'user') { 'HKCU:' } else { 'HKLM:' }
+    $uninstKey = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$Program"
+    Check 'Apps & Features key exists' (Test-Path $uninstKey)
+    if (Test-Path $uninstKey) {
+        $props = Get-ItemProperty $uninstKey
+        Check 'Apps & Features DisplayName' ($props.DisplayName -eq $Program)
+        Check 'UninstallString points at Uninstall.exe' ($props.UninstallString -like '*Uninstall.exe*') $props.UninstallString
+    }
+    if ($json -and $json.autostart) {
+        $run = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+        Check 'Run autostart value present' ($null -ne $run.$Program) $run.$Program
+    }
+}
+
+# install.json is read here in both modes: the script-only checks below
+# (uninstall shortcut, extra shortcuts, verbs) key off the record.
+$jsonPath = Join-Path $InstallDir 'install.json'
+if (-not $json -and (Test-Path $jsonPath)) {
+    try { $json = Get-Content $jsonPath -Raw | ConvertFrom-Json } catch { }
+}
+
+# --- Shortcuts (script-only: --verify does not resolve .lnk targets) -------
 function Test-Shortcut([string]$Path, [string]$Name) {
     Check "shortcut exists: $Name" (Test-Path $Path) $Path
     if (Test-Path $Path) {
@@ -86,38 +146,28 @@ if ($json -and $json.extra_shortcuts) {
     }
 }
 
-# --- Registry ---------------------------------------------------------------
-$root = if ($Scope -eq 'user') { 'HKCU:' } else { 'HKLM:' }
-$uninstKey = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$Program"
-Check 'Apps & Features key exists' (Test-Path $uninstKey)
-if (Test-Path $uninstKey) {
-    $props = Get-ItemProperty $uninstKey
-    Check 'Apps & Features DisplayName' ($props.DisplayName -eq $Program)
-    Check 'UninstallString points at Uninstall.exe' ($props.UninstallString -like '*Uninstall.exe*') $props.UninstallString
-}
-if ($json -and $json.autostart) {
-    $run = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-    Check 'Run autostart value present' ($null -ne $run.$Program) $run.$Program
-}
-
-# --- File associations (only when install.json records them) ----------------
-# Note: these check the Software\Classes registration. Whether the file
-# actually OPENS with the program by default also depends on the user's
-# UserChoice (hash-protected; the installer cannot set it) — see
-# docs/FIELD_VERIFICATION.md Run 5 for the manual Open With check.
+# --- Context verbs (script-only: --verify does not check verbs) ------------
+# Note: whether the file actually OPENS with the program by default also
+# depends on the user's UserChoice (hash-protected; the installer cannot
+# set it) - see docs/FIELD_VERIFICATION.md Run 5 for the manual Open With
+# check.
 if ($json -and $json.associations) {
+    $root = if ($Scope -eq 'user') { 'HKCU:' } else { 'HKLM:' }
     foreach ($a in $json.associations) {
-        $extKey = "$root\SOFTWARE\Classes\$($a.extension)"
         $pidKey = "$root\SOFTWARE\Classes\$($a.prog_id)"
-        $extItem = Get-Item $extKey -ErrorAction SilentlyContinue
-        $cur = if ($extItem) { $extItem.GetValue('') } else { $null }
-        Check "association default: $($a.extension)" ($cur -eq $a.prog_id) "$cur"
-        $owp = Get-ItemProperty "$extKey\OpenWithProgids" -ErrorAction SilentlyContinue
-        Check "association OpenWithProgids: $($a.extension)" ($null -ne $owp -and $null -ne $owp.$($a.prog_id))
-        Check "association ProgId exists: $($a.prog_id)" (Test-Path $pidKey)
-        $cmd = Get-ItemProperty "$pidKey\shell\open\command" -ErrorAction SilentlyContinue
-        Check "association open command: $($a.prog_id)" ($null -ne $cmd -and $cmd.'(default)' -like "*$InstallDir*") $cmd.'(default)'
-        # Context verbs recorded for this association (v0.5.0).
+        if (-not $verifyRan) {
+            $extKey = "$root\SOFTWARE\Classes\$($a.extension)"
+            $extItem = Get-Item $extKey -ErrorAction SilentlyContinue
+            $cur = if ($extItem) { $extItem.GetValue('') } else { $null }
+            Check "association default: $($a.extension)" ($cur -eq $a.prog_id) "$cur"
+            $owp = Get-ItemProperty "$extKey\OpenWithProgids" -ErrorAction SilentlyContinue
+            Check "association OpenWithProgids: $($a.extension)" ($null -ne $owp -and $null -ne $owp.$($a.prog_id))
+            Check "association ProgId exists: $($a.prog_id)" (Test-Path $pidKey)
+            $cmd = Get-ItemProperty "$pidKey\shell\open\command" -ErrorAction SilentlyContinue
+            Check "association open command: $($a.prog_id)" ($null -ne $cmd -and $cmd.'(default)' -like "*$InstallDir*") $cmd.'(default)'
+        } else {
+            Check "association ProgId exists: $($a.prog_id)" (Test-Path $pidKey)
+        }
         if ($a.verbs) {
             foreach ($v in $a.verbs) {
                 $verbKey = "$pidKey\shell\$($v.name)"
@@ -140,6 +190,8 @@ if ($Uninstall) {
     if (Test-Path $un) {
         Start-Process $un -ArgumentList '--uninstall', '--silent' -Wait
         Start-Sleep -Seconds 2
+        $root = if ($Scope -eq 'user') { 'HKCU:' } else { 'HKLM:' }
+        $uninstKey = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$Program"
         Check 'install dir removed' (-not (Test-Path $InstallDir)) $InstallDir
         Check 'Apps & Features key removed' (-not (Test-Path $uninstKey))
         if (-not $json -or $json.start_menu_shortcut) {

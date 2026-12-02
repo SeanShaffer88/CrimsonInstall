@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.0] - 2026-12-02
 
 - **CI runs the full documented gate.** `ci.yml` previously ran only
   the host side, so a commit could pass CI and still break the
@@ -20,6 +20,14 @@
   trusted channel or verify `SHA256SUMS.txt` out-of-band. This
   changelog's v0.7.0 section was also retitled (it had been left
   under Unreleased).
+- **`scripts/field-verify.ps1` runs the built-in `--verify` as its
+  post-condition core** (pass `-Installer <Setup-exe>`): files + CRC
+  against the embedded payload, uninstall registry key, Run entry and
+  associations come from the installer itself; the script keeps the
+  checks `--verify` cannot do (shortcut target resolution, uninstall
+  shortcut, extra shortcuts, context verbs) and the `-Uninstall`
+  residue scan. Without `-Installer` it falls back to the old
+  existence-level manual checks.
 - **Releases are tag-only from now on.** Pushing a version tag is
   the whole release process: CI builds the assets and creates the
   release, titled `CrimsonInstall v<version>` with this version's
