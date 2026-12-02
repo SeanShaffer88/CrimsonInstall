@@ -288,6 +288,8 @@ Generates a **PortableApps.com Format directory tree**, not a `.paf.exe`:
 <AppNamePortable>/
   App/AppInfo/appinfo.ini       generated from installer.toml + [paf]
   App/AppInfo/appicon.ico       copied from icon_file, when set (validated)
+  App/AppInfo/appicon_<N>.png   PNG frames of that icon, when set
+  App/AppInfo/installer.ini     generated when [paf] close_exe is set
   App/AppInfo/License.txt       copied from license_file, when it exists
   App/<BaseAppName>/...         the payload, unmodified
   Data/                         empty; where the app should write settings
@@ -325,6 +327,10 @@ freeware = true
 commercial_use = true
 package_version = "2.5.0.0"    # default: version zero-padded to 4 numeric parts
 start = "App\\SecondApp\\SecondApp.bat"   # default: App\<base>\<exe_name>
+close_exe = "App\\SecondApp\\helper.bat"  # executable the official installer
+                              # should close before installing (package-root-
+                              # relative); generates App/AppInfo/installer.ini
+close_name = "SecondApp Helper" # friendly name (CloseName=); optional
 ```
 
 Overrides from the CLI beat the `[paf]` section, and `--name`/`--version`/
@@ -333,6 +339,15 @@ as `pack`). `--force` writes into an existing directory, creating and
 overwriting CrimsonInstall's own files and leaving anything else there
 alone; without it, an existing output directory is a verification
 failure (exit 3).
+
+Icon handling: when `icon_file` is set, the validated `.ico` is copied
+as `appicon.ico`, and every PNG frame inside it is also written as
+`appicon_<width>.png` (width 0 in the ICO directory = 256; BMP/DIB
+frames stay in the .ico — the PA.c Platform renders PNG frames
+directly). `installer.ini` is written only when `close_exe` is set
+and does not name the same executable as `Start` (the official
+installer already checks that one); it carries a `[CheckRunning]`
+section with `CloseEXE=` and, when set, `CloseName=`.
 
 Two honest limits:
 

@@ -153,7 +153,7 @@ fn toml_string(s: &str) -> String {
 /// `[[context_verb]]` blocks).
 pub fn serialize_config(cfg: &InstallerConfig) -> String {
     let mut s = format!(
-        "# Serialized by `crimsoninstall pack` — final merged configuration.\nprogram_name = {}\nversion = {}\ntagline = {}\nexe_name = {}\npublisher = {}\nlicense_file = {}\ndefault_scope = {}\nshow_autostart = {}\nshow_tray = {}\nshow_minimized = {}\nbuilt_by = {}\nwindow_title = {}\nicon_file = {}\ninstall_dir_name = {}\ndefault_desktop = {}\ndefault_start_menu = {}\ndefault_autostart = {}\ndefault_tray = {}\ndefault_minimized = {}\nmin_windows_build = {}\nsuccess_message = {}\nfailure_message = {}\ncompression = {}\n",
+        "# Serialized by `crimsoninstall pack` — final merged configuration.\nprogram_name = {}\nversion = {}\ntagline = {}\nexe_name = {}\npublisher = {}\nlicense_file = {}\ndefault_scope = {}\nshow_autostart = {}\nshow_tray = {}\nshow_minimized = {}\nbuilt_by = {}\nwindow_title = {}\nicon_file = {}\ninstall_dir_name = {}\ndefault_desktop = {}\ndefault_start_menu = {}\ndefault_associate = {}\ndefault_autostart = {}\ndefault_tray = {}\ndefault_minimized = {}\nmin_windows_build = {}\nsuccess_message = {}\nfailure_message = {}\ncompression = {}\n",
         toml_string(&cfg.program_name),
         toml_string(&cfg.version),
         toml_string(&cfg.tagline),
@@ -170,6 +170,7 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
         toml_string(&cfg.install_dir_name),
         cfg.default_desktop,
         cfg.default_start_menu,
+        cfg.default_associate,
         cfg.default_autostart,
         cfg.default_tray,
         cfg.default_minimized,

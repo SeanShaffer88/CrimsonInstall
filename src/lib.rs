@@ -14,6 +14,7 @@ pub mod deflate;
 pub mod install;
 pub mod paf;
 pub mod peres;
+pub mod verify;
 #[cfg(windows)]
 pub mod win;
 
@@ -323,6 +324,9 @@ pub struct InstallerConfig {
     pub install_dir_name: String,
     pub default_desktop: bool,
     pub default_start_menu: bool,
+    /// Initial state of the file-association checkbox; associations
+    /// stay config-declared, this only seeds the default.
+    pub default_associate: bool,
     pub default_autostart: bool,
     pub default_tray: bool,
     pub default_minimized: bool,
@@ -374,6 +378,7 @@ impl Default for InstallerConfig {
             install_dir_name: String::new(),
             default_desktop: true,
             default_start_menu: true,
+            default_associate: true,
             default_autostart: false,
             default_tray: false,
             default_minimized: false,
@@ -556,6 +561,9 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     }
     if let Some(b) = parse_bool("default_start_menu")? {
         cfg.default_start_menu = b;
+    }
+    if let Some(b) = parse_bool("default_associate")? {
+        cfg.default_associate = b;
     }
     if let Some(b) = parse_bool("default_autostart")? {
         cfg.default_autostart = b;
@@ -1019,9 +1027,10 @@ pub fn install_json(
         .collect();
     let assocs_json: Vec<String> = associations.iter().map(association_record_json).collect();
     format!(
-        "{{\n  \"program_name\": \"{}\",\n  \"version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
+        "{{\n  \"program_name\": \"{}\",\n  \"version\": \"{}\",\n  \"installer_version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
         json_escape(&cfg.program_name),
         json_escape(&cfg.version),
+        json_escape(env!("CARGO_PKG_VERSION")),
         json_escape(&cfg.publisher),
         json_escape(&cfg.exe_name),
         opts.scope.as_str(),
@@ -1757,10 +1766,16 @@ pub fn build_install_plan(
         "HKCU"
     };
     // Association targets must exist in the payload (config error,
-    // surfaced at install / dry-run time like at pack time).
-    let file_names: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
-    validate_association_targets(cfg, &file_names).map_err(ArchiveError)?;
-    let associations = association_plans(cfg, &dir);
+    // surfaced at install / dry-run time like at pack time). With the
+    // associations opted out, none are planned or validated — the
+    // user declined them, and a config slip must not block the install.
+    let associations = if opts.associate_files {
+        let file_names: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+        validate_association_targets(cfg, &file_names).map_err(ArchiveError)?;
+        association_plans(cfg, &dir)
+    } else {
+        Vec::new()
+    };
     let key = uninstall_key_path(&cfg.program_name);
     let dir_s = dir.to_string_lossy().to_string();
     let sz = |name: &str, value: String| RegistryWrite {
@@ -1953,6 +1968,54 @@ pub fn required_space(total_payload_bytes: u64) -> u64 {
     total_payload_bytes.saturating_mul(11).div_ceil(10)
 }
 
+/// Numeric-aware version comparison for the upgrade/downgrade guard:
+/// dot-separated parts compare numerically where both sides parse as
+/// integers (missing parts count as 0), otherwise lexically. `1.9` <
+/// `1.10`, `2.0` == `2.0.0`.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let pa: Vec<&str> = a.trim().split('.').collect();
+    let pb: Vec<&str> = b.trim().split('.').collect();
+    let n = pa.len().max(pb.len());
+    for i in 0..n {
+        let x = pa.get(i).copied().unwrap_or("0");
+        let y = pb.get(i).copied().unwrap_or("0");
+        let ord = match (x.trim().parse::<u64>(), y.trim().parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            _ => x.trim().cmp(y.trim()),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Warnings computed from a plan before anything touches the disk:
+/// currently the classic 260-char MAX_PATH risk for the payload's
+/// deepest files under a deep custom install dir.
+pub fn long_path_warnings(plan: &InstallPlan) -> Vec<String> {
+    let mut worst: Option<(usize, &str)> = None;
+    for f in &plan.files {
+        let len = plan
+            .install_dir
+            .join(&f.rel)
+            .to_string_lossy()
+            .chars()
+            .count();
+        if worst.map(|(l, _)| len > l).unwrap_or(true) {
+            worst = Some((len, &f.rel));
+        }
+    }
+    match worst {
+        Some((len, rel)) if len > 260 => vec![format!(
+            "long-path warning: {} lands at {} characters, past the classic 260-char MAX_PATH limit; prefer a shallower install folder (Windows' long-path opt-in also helps)",
+            rel, len
+        )],
+        _ => Vec::new(),
+    }
+}
+
 /// Pure disk-space verdict (the platform layer supplies the free value).
 pub fn space_ok(total_payload_bytes: u64, free_bytes: u64) -> bool {
     free_bytes >= required_space(total_payload_bytes)
@@ -1969,6 +2032,15 @@ pub struct InstalledRecord {
     pub shortcut_names: Vec<String>,
     pub autostart: bool,
     pub associations: Vec<AssociationRecord>,
+    /// Shortcut choices as written to install.json (records written
+    /// before these fields existed parse as `false`).
+    pub desktop_shortcut: bool,
+    pub start_menu_shortcut: bool,
+    /// The project version recorded at install time (`None` for
+    /// records written before version tracking, or when empty).
+    pub version: Option<String>,
+    /// `user` or `system`, as written to install.json.
+    pub scope: String,
 }
 
 /// A string-or-null field of one of our JSON objects.
@@ -2211,6 +2283,10 @@ pub fn parse_install_json(text: &str) -> Option<InstalledRecord> {
         shortcut_names,
         autostart: json_bool_field(text, "autostart"),
         associations: json_association_records(text),
+        desktop_shortcut: json_bool_field(text, "desktop_shortcut"),
+        start_menu_shortcut: json_bool_field(text, "start_menu_shortcut"),
+        version: json_string_field(text, "version").filter(|v| !v.is_empty()),
+        scope: json_string_field(text, "scope").unwrap_or_default(),
     })
 }
 

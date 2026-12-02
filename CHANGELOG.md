@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+- **Built-in verify (`--verify`, new `src/verify.rs`):** the
+  `scripts/field-verify.ps1` post-condition checklist is now a
+  host-testable operation in the binary. `--verify [--dir <path>]`
+  re-checks an installed program against its `install.json` (with
+  `--json` for machines): install folder, record identity, every
+  payload file present with matching CRC against the embedded
+  payload, `Uninstall.exe`, the uninstall registry key and its
+  values, the autostart Run entry, each recorded association (ext
+  default, OpenWithProgids, ProgId open command), and the recorded
+  shortcuts. Checks that cannot run on the current platform are
+  reported as skipped, never as failures. Exit 0 only when nothing
+  failed.
+
+- **Version awareness:** `install.json` records `installer_version`
+  (the CrimsonInstall build that performed the install) alongside the
+  project version. Reinstalling over an existing install of ours is
+  now version-aware: upgrades and same-version reinstalls are
+  described in the log and CLI output (`Upgraded <prog> from X to
+  Y`), while a **downgrade is refused** without `--force` (`downgrade
+  refused: version X is installed and this installer is Y`).
+  Comparison is numeric-aware (`1.9` < `1.10`, `2.0` == `2.0.0`).
+
+- **Association opt-out:** the Options view's static "Will associate:"
+  line is now a real **"Associate file types"** checkbox (same slot,
+  no layout shift; shown only when the project declares
+  associations), and the CLI gains `--associate` / `--no-associate`.
+  The manifest key `default_associate` seeds the initial state. With
+  the opt-out, no association or verb registry writes are planned,
+  performed, or recorded — and an association config slip cannot
+  block the install.
+
+- **Small wins:**
+  - `hash <file>... [--json]` — SHA-256 sums for arbitrary files in
+    SHA256SUMS format (`<hex>  <path>`).
+  - `--log-to-install-dir` — after a successful install, the session
+    log is also written into the install folder as `install.log`
+    (uninstall sweeps the whole folder, so nothing lingers).
+  - Long-path pre-check: when the resolved install dir would push the
+    deepest payload file past the classic 260-char MAX_PATH limit, a
+    warning is printed and logged before extraction begins.
+
+- **PAF additions (`paf-tree`):** PNG frames of the project icon are
+  extracted from the `.ico` as `App/AppInfo/appicon_<N>.png` (the PA.c
+  Platform renders PNG frames directly; BMP/DIB frames stay in the
+  .ico). Two new `[paf]` keys, `close_exe` and `close_name`, generate
+  an optional `App/AppInfo/installer.ini` with a `[CheckRunning]`
+  section (`CloseEXE=` + optional `CloseName=`) telling the official
+  installer which running executable to close; it is omitted when
+  `close_exe` is unset or names the same executable as `Start`.
+
 - **`paf-tree --invoke-installer <PortableApps.comInstaller.exe>`:**
   after generating the PAF tree, the official PortableApps.com
   Installer is run on it right away (it receives the tree directory as
