@@ -63,6 +63,7 @@ Usage:\n\
   installer.exe --clean              Remove program files, shortcuts, registry and data\n\
   installer.exe --extract --to <dir> Portable mode: unpack the payload only (no registry/shortcuts/uninstaller)\n\
   installer.exe pack|inspect|strip|extract   Packager mode (see docs/AI_PACKAGING.md)\n\
+  installer.exe paf-tree   PortableApps.com Format tree mode (see docs/AI_PACKAGING.md)\n\
 Options:\n\
   --scope user|system     Install scope (default from installer.toml)\n\
   --dir <path>            Custom install directory\n\
