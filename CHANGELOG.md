@@ -23,6 +23,9 @@ Tests and documentation only; no behaviour changes.
 - **README:** new "How this compares to Inno Setup / NSIS / WiX for
   small tools" section — where each established installer wins, the
   narrow list where CrimsonInstall wins, and where it plainly loses.
+  The README was then rewritten in plain English at SEAN's direction:
+  shorter sentences, no bloat, no unnecessary commentary; the facts
+  and the honesty stayed.
 
 ## [0.6.0] - 2026-12-01
 
