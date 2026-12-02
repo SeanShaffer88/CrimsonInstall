@@ -8,11 +8,26 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn parse_toml(text: &str) -> BTreeMap<String, String> {
+/// Flat keys plus `[[extra_shortcut]]` sections (returned as a list of
+/// exe/name/desktop/start_menu tuples).
+type ExtraShortcut = (String, String, bool, bool);
+
+fn parse_toml_full(text: &str) -> (BTreeMap<String, String>, Vec<ExtraShortcut>) {
     let mut map = BTreeMap::new();
+    let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut in_extra = false;
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[extra_shortcut]]" {
+            extras.push(BTreeMap::new());
+            in_extra = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_extra = false;
             continue;
         }
         if let Some(eq) = line.find('=') {
@@ -23,10 +38,32 @@ fn parse_toml(text: &str) -> BTreeMap<String, String> {
             } else {
                 raw.split('#').next().unwrap_or("").trim().to_string()
             };
-            map.insert(key, value);
+            if in_extra {
+                if let Some(m) = extras.last_mut() {
+                    m.insert(key, value);
+                }
+            } else {
+                map.insert(key, value);
+            }
         }
     }
-    map
+    let tuples = extras
+        .iter()
+        .filter_map(|m| {
+            let exe = m.get("exe")?.clone();
+            let name = m
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| exe.rsplit(['/', '\\']).next().unwrap_or(&exe).to_string());
+            Some((
+                exe,
+                name,
+                m.get("desktop").map(|v| v == "true").unwrap_or(false),
+                m.get("start_menu").map(|v| v == "true").unwrap_or(true),
+            ))
+        })
+        .collect();
+    (map, tuples)
 }
 
 fn rust_str(s: &str) -> String {
@@ -75,9 +112,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let toml_text = fs::read_to_string(root.join("installer.toml")).unwrap_or_default();
-    let cfg = parse_toml(&toml_text);
+    let (cfg, extra_shortcuts) = parse_toml_full(&toml_text);
     let get = |k: &str, d: &str| cfg.get(k).cloned().unwrap_or_else(|| d.to_string());
     let get_bool = |k: &str| cfg.get(k).map(|v| v == "true").unwrap_or(false);
+    let get_bool_d = |k: &str, d: bool| cfg.get(k).map(|v| v == "true").unwrap_or(d);
 
     let license_path = root.join(get("license_file", "license.txt"));
     let license = fs::read_to_string(&license_path).unwrap_or_default();
@@ -125,6 +163,70 @@ fn main() {
         "pub const LICENSE_TEXT: &str = {};\n",
         rust_str(&license)
     ));
+    // v0.3.0 keys.
+    generated.push_str(&format!(
+        "pub const BUILT_BY: &str = {};\n",
+        rust_str(&get("built_by", "Built by Sean Shaffer"))
+    ));
+    generated.push_str(&format!(
+        "pub const WINDOW_TITLE: &str = {};\n",
+        rust_str(&get("window_title", ""))
+    ));
+    generated.push_str(&format!(
+        "pub const ICON_FILE: &str = {};\n",
+        rust_str(&get("icon_file", ""))
+    ));
+    generated.push_str(&format!(
+        "pub const INSTALL_DIR_NAME: &str = {};\n",
+        rust_str(&get("install_dir_name", ""))
+    ));
+    generated.push_str(&format!(
+        "pub const DEFAULT_DESKTOP: bool = {};\n",
+        get_bool_d("default_desktop", true)
+    ));
+    generated.push_str(&format!(
+        "pub const DEFAULT_START_MENU: bool = {};\n",
+        get_bool_d("default_start_menu", true)
+    ));
+    generated.push_str(&format!(
+        "pub const DEFAULT_AUTOSTART: bool = {};\n",
+        get_bool("default_autostart")
+    ));
+    generated.push_str(&format!(
+        "pub const DEFAULT_TRAY: bool = {};\n",
+        get_bool("default_tray")
+    ));
+    generated.push_str(&format!(
+        "pub const DEFAULT_MINIMIZED: bool = {};\n",
+        get_bool("default_minimized")
+    ));
+    generated.push_str(&format!(
+        "pub const MIN_WINDOWS_BUILD: u32 = {};\n",
+        get("min_windows_build", "0").parse::<u32>().unwrap_or(0)
+    ));
+    generated.push_str(&format!(
+        "pub const SUCCESS_MESSAGE: &str = {};\n",
+        rust_str(&get("success_message", ""))
+    ));
+    generated.push_str(&format!(
+        "pub const FAILURE_MESSAGE: &str = {};\n",
+        rust_str(&get("failure_message", ""))
+    ));
+    generated.push_str(&format!(
+        "pub const COMPRESSION: &str = {};\n",
+        rust_str(&get("compression", "store"))
+    ));
+    let extras_lit: Vec<String> = extra_shortcuts
+        .iter()
+        .map(|(exe, name, d, s)| format!("({}, {}, {}, {})", rust_str(exe), rust_str(name), d, s))
+        .collect();
+    generated.push_str(&format!(
+        "pub const EXTRA_SHORTCUTS: &[(&str, &str, bool, bool)] = &[{}];\n",
+        extras_lit.join(", ")
+    ));
+    if !get("icon_file", "").is_empty() {
+        println!("cargo:rerun-if-changed={}", get("icon_file", ""));
+    }
     fs::write(out_dir.join("config.rs"), generated).expect("write config.rs");
 
     // Pack payload/
@@ -138,12 +240,51 @@ fn main() {
     // Windows resources: icon + manifest (DPI v2, dark-mode friendly).
     let target = env::var("TARGET").unwrap_or_default();
     if target.contains("windows") {
-        embed_windows_resources(&root, &out_dir);
+        embed_windows_resources(
+            &root,
+            &out_dir,
+            &get("program_name", "SampleApp"),
+            &get("version", "1.0.0"),
+            &get("publisher", "Sean Shaffer"),
+            &get("icon_file", ""),
+        );
     }
 }
 
-fn embed_windows_resources(root: &Path, out_dir: &Path) {
-    let icon = root.join("assets/icon.ico");
+fn version_quad(version: &str) -> (u32, u32, u32, u32) {
+    let mut parts = [0u32; 4];
+    for (i, p) in version.split('.').take(4).enumerate() {
+        parts[i] = p.parse::<u32>().unwrap_or(0);
+    }
+    (parts[0], parts[1], parts[2], parts[3])
+}
+
+fn rc_str(s: &str) -> String {
+    // VERSIONINFO strings are quoted in the .rc; escape backslash/quote.
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn embed_windows_resources(
+    root: &Path,
+    out_dir: &Path,
+    program_name: &str,
+    version: &str,
+    publisher: &str,
+    icon_file: &str,
+) {
+    // icon_file (installer.toml) wins when set and present; the bundled
+    // assets/icon.ico is the fallback.
+    let custom_icon = if icon_file.is_empty() {
+        None
+    } else {
+        let p = root.join(icon_file);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let icon = custom_icon.unwrap_or_else(|| root.join("assets/icon.ico"));
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="1.0.0.0" name="CrimsonInstall"/>
@@ -164,10 +305,21 @@ fn embed_windows_resources(root: &Path, out_dir: &Path) {
     if fs::write(&manifest_path, manifest).is_err() {
         return;
     }
+    // VERSIONINFO from installer.toml so Properties -> Details shows the
+    // packaged program's identity (FileVersion padded to 4 parts).
+    let (a, b, c, d) = version_quad(version);
+    let versioninfo = format!(
+        "1 VERSIONINFO\nFILEVERSION {a},{b},{c},{d}\nPRODUCTVERSION {a},{b},{c},{d}\nBEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904b0\"\n    BEGIN\n      VALUE \"FileDescription\", \"{desc}\"\n      VALUE \"ProductName\", \"{prod}\"\n      VALUE \"FileVersion\", \"{ver}\"\n      VALUE \"ProductVersion\", \"{ver}\"\n      VALUE \"CompanyName\", \"{pubn}\"\n      VALUE \"OriginalFilename\", \"CrimsonInstall.exe\"\n    END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n",
+        desc = rc_str(&format!("{program_name} Setup")),
+        prod = rc_str(program_name),
+        ver = rc_str(version),
+        pubn = rc_str(publisher),
+    );
     let rc = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        "1 ICON \"{}\"\n1 24 \"{}\"\n{}",
         icon.to_string_lossy().replace('\\', "\\\\"),
-        manifest_path.to_string_lossy().replace('\\', "\\\\")
+        manifest_path.to_string_lossy().replace('\\', "\\\\"),
+        versioninfo
     );
     let rc_path = out_dir.join("resources.rc");
     if fs::write(&rc_path, rc).is_err() {

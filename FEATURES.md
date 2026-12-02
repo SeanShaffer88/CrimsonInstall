@@ -1,5 +1,31 @@
 # Features
 
+- **v0.3.0:** optional DEFLATE compression (hand-rolled inflate +
+  fixed-Huffman/LZ77 encoder; archive format v2 with per-entry
+  stored/deflated flag, v1 archives still unpack; bundle format v2,
+  v1 bundles still accepted); cancellable installs (Cancel button,
+  rollback of the current run's files); collision guard (foreign
+  non-empty target → GUI Overwrite/Abort warning, CLI needs `--force`;
+  our own previous install upgrades in place) and disk-space check
+  (payload × 1.1); progress detail ("Extracting <file> — N of M" +
+  percentage) in GUI and `--verbose` CLI; post-install buttons (Launch
+  now / Open install folder / View log; failure view adds Copy log
+  path); in-window license reader (Read here / Back) alongside the
+  editor link; richer `installer.toml` (`built_by`, `window_title`,
+  `icon_file`, `install_dir_name`, `default_*` checkbox states,
+  `min_windows_build`, `success_message` / `failure_message`,
+  `compression`, `[[extra_shortcut]]` blocks); PE VERSIONINFO generated
+  from the project config; portable `extract` mode (payload only);
+  `--log <path>`; uninstall confirmation lists will/won't-remove;
+  field-verification run-sheet + post-condition script prepared
+  (`docs/FIELD_VERIFICATION.md`, `scripts/field-verify.ps1`).
+
+- **Packager mode (v0.2.0):** `pack` appends a project's config + payload
+  as a CRC-guarded bundle to a prebuilt stub exe — any project packaged
+  with one command, no recompile; `inspect` verifies a packed file
+  (config, payload listing, SHA-256); `strip` restores the stub
+  byte-for-byte. AI operator contract in `docs/AI_PACKAGING.md`.
+
 - Single-window installer, three views in one window (Welcome & License →
   Installation & Configuration → Progress/Completion), no wizard sidebar.
 - Charcoal `#1A1A1E` + crimson `#DC2645` theme, DWM dark title bar,

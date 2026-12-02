@@ -1,7 +1,7 @@
 # CrimsonInstall — Project Rules
 
 Prompt in force: The Elite Software Master Prompt v1.1 · Adaptive Engineering Contract V4.0
-Purpose in one line: Reusable native Windows custom installer template — edit `installer.toml` + `payload/`, rebuild, ship a different project's installer.
+Purpose in one line: Reusable native Windows custom installer — template mode (edit `installer.toml` + `payload/`, rebuild) and packager mode (v0.2.0: `pack` appends a bundle to a prebuilt stub, no rebuild; AI contract in `docs/AI_PACKAGING.md`).
 Tier: t1b (GUI/tray-class utility) — see `.project-tier`.
 
 ## Project Manifest

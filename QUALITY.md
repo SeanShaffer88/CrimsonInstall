@@ -1,28 +1,46 @@
-# QUALITY.md — CrimsonInstall v0.1.1
+# QUALITY.md — CrimsonInstall v0.3.0
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
 
 | Area | State | Evidence |
 |---|---|---|
-| Config parsing (hand-written TOML subset) | Verified | Host tests incl. rejection of malformed input and bad scope/booleans |
-| Payload archive pack/unpack | Verified | Round-trip tests incl. subfolders, empty files, truncation and `..` traversal rejection |
+| Config parsing (hand-written TOML subset) | Verified | Host tests incl. rejection of malformed input, all v0.3.0 keys, `[[extra_shortcut]]` sections, and serialize→parse round-trips (template + bundle serializers) |
+| Payload archive pack/unpack (v1 + v2) | Verified | Round-trip tests incl. subfolders, empty files, truncation and `..` traversal rejection; v2 per-entry store/deflate flags; a v1 fixture built by the old writer still unpacks |
+| DEFLATE (hand-rolled inflate + fixed-Huffman LZ77 encoder) | Verified | Three Python-zlib fixtures (dynamic Huffman, level-9 binary, stored blocks) embedded with provenance inflate correctly; Rust-encoded output decompresses under Python zlib (checked in the release gate) and round-trips in tests; text fixture shrinks to under a quarter |
 | Scope path resolution | Verified | Host tests for user/system/custom paths |
 | CLI parse + elevated-relaunch arg round-trip | Verified | Lossless round-trip test incl. quoted path with a space |
 | Reconfigurability (different config → different project) | Verified | Test installs two different projects with the same operations, checks files + `install.json`, uninstalls one |
 | Embedded sample payload/config coherence | Verified | Test checks the built-in payload contains `exe_name` and the license is embedded |
-| Gate (fmt, clippy host + windows-gnu, host tests) | Verified | Run locally for v0.1.1, all green |
-| Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` section present with icon + manifest; feature strings present |
-| GUI rendering on a real PC | Partially Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01: window, charcoal background, crimson Continue button and all View 1 text render on his Windows PC — with the defect that every text label sat on a white rectangular box (wrong-HDC bug in the colour handlers, fixed in v0.1.1). The v0.1.1 fix itself is Unverified until SEAN runs it |
-| Actual install / shortcuts / Run key / Apps & Features on a real PC | Unverified | Code paths compile and are unit-isolated, but COM shortcut creation and registry writes have only run in CI-grade checks, not on SEAN's PC |
+| Packager hashes (SHA-256, CRC-32) | Verified | Known-answer vectors incl. the FIPS "abc" SHA-256 and the CRC-32 check value |
+| Pack / inspect / strip / extract | Verified | Host tests: round-trip on a fake stub, refusal to pack a bundled stub, pack → strip byte-identity via the CLI, usage errors exit 2; extract writes payload only (no `install.json`, no `.crimson/`); plus live proof packs on this machine (`dist/proof/`) with `inspect --json` output saved |
+| Bundle fallback | Verified | Corrupt-CRC bundle is rejected by the resolver (host test); startup then uses the embedded project. Bundle format v2 accepted; v1 bundles still resolve |
+| Installs from packed bundles | Verified (host) | Tests pack projects and install from the packed bytes through the existing operations; `.crimson/` metadata entries are never extracted; `install.json` (incl. `files[]` and `extra_shortcuts[]`) matches each project |
+| Install plan as data | Verified | Tests assert the plan's files, shortcut specs, registry writes and Run entry without Windows; `--dry-run` returns the plan and creates nothing |
+| Cancellation | Verified (host) | Test flips the cancel flag after the second of six files via the after-file hook: install fails as cancelled, this run's files are removed, no `install.json` |
+| Collision + disk space | Verified (host) | `classify_target` Fresh/Ours/Foreign tests; foreign target refuses without force and proceeds with it; `space_ok`/`required_space` tested with injected free-space values, and a zero-free-space install is refused |
+| Progress reporting | Verified (host) | Callback test asserts per-file "N of M" descriptions and a final 100% |
+| Uninstall plan | Verified (host) | Plan rebuilt from `install.json` lists files, shortcut names and the Run entry; will/won't-remove text renders; uninstall removes the payload files |
+| Packed exe on Windows | Unverified | A packed installer's GUI/install run on a real PC has not been observed |
+| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally for v0.3.0, all green |
+| Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` present with icon + manifest + VERSIONINFO whose strings match `installer.toml` (checked in the gate) |
+| GUI rendering on a real PC | Partially Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01: window, charcoal background, crimson Continue button and all View 1 text render on his Windows PC — with the defect that every text label sat on a white rectangular box (wrong-HDC bug in the colour handlers, fixed in v0.1.1). The v0.1.1 fix itself is Unverified until SEAN runs it. All v0.3.0 GUI additions (license view, warning view, Cancel, result buttons) are likewise Unverified on a real PC |
+| Actual install / shortcuts / Run key / Apps & Features on a real PC | Unverified | Code paths compile and are unit-isolated, but COM shortcut creation and registry writes have not run on SEAN's PC. **A complete field run-sheet is prepared** — `docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1` — and this row stays Unverified until it is run and its results table filled in |
 | UAC elevation flow | Unverified | Relaunch code compiles; the live prompt/accept flow has not been observed |
-| Uninstall on a real PC (incl. self-delete scheduling) | Unverified | Filesystem removal is host-tested; registry/shortcut removal and reboot-scheduled self-delete are not field-observed |
+| Uninstall on a real PC (incl. self-delete scheduling) | Unverified | Filesystem removal is host-tested; registry/shortcut removal and reboot-scheduled self-delete are not field-observed (covered by the prepared run-sheet) |
 
 ## Known limitations
 
+- Packager mode: a packed exe keeps the stub's icon and PE version
+  metadata (per-project icons need PE resource editing — future work),
+  and the `Uninstall.exe` copy inside a packed install carries the
+  bundle, so it is as large as the whole Setup.exe (uninstall does not
+  depend on the bundle; it reads `install.json` / the registry).
+- File associations / extra registered files are **planned, not built**
+  (see `docs/AI_PACKAGING.md`).
 - Sample payload is a `.bat` demo, by design (see README).
-- Mid-extract cancel is not offered; extraction of template-scale payloads
-  is near-instant and the window stays responsive.
+- Cancel is checked between files, not mid-file; template-scale
+  payloads extract near-instantly per file.
 - The uninstaller removes the install folder's contents; user data a
   program created elsewhere is the program's own responsibility.
 - Binaries are unsigned, per SEAN's standing rule (no signing unless

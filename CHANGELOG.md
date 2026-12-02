@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.3.0] - 2026-12-01
+
+SEAN's suggestion batch, by his headings:
+
+- **Reliability & verification:** field-verification run-sheet prepared
+  (`docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1` — runtime
+  stays Unverified until run); install operations now expose the full
+  plan as data (files, shortcut specs, registry writes, Run entry) with
+  post-condition, dry-run and uninstall-plan tests; extraction is
+  cancellable (AtomicBool between files, GUI Cancel button, rollback of
+  the current run's files, no partial state).
+- **Usability & polish:** `built_by` / `window_title` config; `icon_file`
+  (template mode); progress detail (current file, N of M, bytes,
+  percentage) in GUI + `--verbose`; Done view gains Open install folder
+  + View log, failure view gains Copy log path; license Read here view
+  inside the window; richer `installer.toml` (`install_dir_name`,
+  `default_*` states, `min_windows_build`, `success_message` /
+  `failure_message`); `[[extra_shortcut]]` multiple executables;
+  optional `compression = "deflate"` (hand-rolled DEFLATE, archive v2,
+  v1 compatible, bundle format v2). File associations / extra
+  registered files: documented as planned, not built.
+- **Robustness:** collision handling (foreign target → GUI
+  Overwrite/Abort, CLI `--force`; own previous install upgrades in
+  place); disk-space check (payload × 1.1 via GetDiskFreeSpaceExW);
+  uninstall confirmation lists will/won't-remove (GUI + `--dry-run`);
+  global `--log <path>`.
+- **Build & distribution:** PE VERSIONINFO generated from the project
+  config; `build-release.ps1` also stages a program-named demo copy;
+  portable `extract` mode (payload only); README gains "Unsigned by
+  design", a "How I use this for my own projects" walkthrough, and
+  "Gotchas".
+
+## [0.2.0] - 2026-12-01
+
+- Packager mode: one command packages any project from a prebuilt stub —
+  no Rust recompile per project. `crimsoninstall pack --manifest
+  <installer.toml> --payload <dir> --stub <exe> --out
+  <Name>-v<Version>-x64-Setup.exe [--json]` appends a bundle (payload
+  archive + `.crimson/config.toml` + `.crimson/license.txt`, closed by a
+  32-byte footer with magic, length and a hand-rolled CRC-32) to a copy
+  of the stub, then verifies its own output before reporting success.
+  Flag overrides: `--name --version --exe --tagline --license --scope
+  --autostart --no-autostart --tray --minimized`. Exit codes
+  0/2/3/4 (ok/usage/verify/io); `--json` reports size + hand-rolled
+  SHA-256.
+- The installer reads an appended bundle at startup (magic + length +
+  CRC all validated) and uses its config/payload/license; any mismatch
+  falls back to the build-time embedded project — template mode is
+  unchanged. Install extraction skips the virtual `.crimson/` entries.
+- `crimsoninstall inspect <Setup.exe> [--json]` reports bundle presence,
+  config, payload listing, CRC state and file SHA-256;
+  `crimsoninstall strip` removes a bundle and restores the stub
+  byte-for-byte (pack → strip identity is tested).
+- `docs/AI_PACKAGING.md`: the AI operator contract (stub, manifest
+  schema, the one command, mandatory inspect verification, known
+  limitations). Worked example at `examples/second-project/`.
+- Verified on the build host: hash vectors (SHA-256/CRC-32), pack /
+  inspect / strip round-trips on a fake stub, corrupt-CRC rejection,
+  and installs of two different projects performed from packed bundle
+  bytes through the existing operations. A packed exe's Windows GUI /
+  install runtime is Unverified.
+
 ## [0.1.1] - 2026-12-01
 
 - Fixed the white boxes behind every text label in the installer window

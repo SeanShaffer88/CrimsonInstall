@@ -1,5 +1,6 @@
 # CrimsonInstall — per-project configuration. Edit THIS file (and payload/)
 # to package a different project. No code changes are needed.
+# Full schema: docs/AI_PACKAGING.md.
 program_name = "SampleApp"
 version = "1.0.0"
 tagline = "A tiny sample program packaged by CrimsonInstall"
@@ -10,3 +11,17 @@ default_scope = "user"
 show_autostart = true
 show_tray = true
 show_minimized = true
+# v0.3.0 keys (defaults shown / commented where the default is built in):
+built_by = "Built by Sean Shaffer"
+# window_title = "SampleApp Setup"   # default: "<Program> Setup"
+# icon_file = "assets/icon.ico"      # template mode only
+# install_dir_name = "SampleApp"     # default: program_name
+default_desktop = true
+default_start_menu = true
+default_autostart = false
+default_tray = false
+default_minimized = false
+min_windows_build = 0
+# success_message = ""
+# failure_message = ""
+compression = "store"
