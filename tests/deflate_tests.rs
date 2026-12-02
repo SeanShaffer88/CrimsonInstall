@@ -79,6 +79,103 @@ fn inflate_rejects_garbage() {
     assert!(inflate(&[]).is_err());
 }
 
+// --------------------------------------------------- dynamic-Huffman encoder
+//
+// The zlib cross-check for these fixtures ran in the sandbox during
+// development (zlib.decompress wbits=-15 on every payload below); here
+// the hand-rolled decoder round-trips them and the block-type bits are
+// asserted so the dynamic path is actually exercised.
+
+fn btype(packed: &[u8]) -> u32 {
+    ((packed[0] >> 1) & 0b11) as u32
+}
+
+#[test]
+fn deflate_dynamic_round_trip_skewed_text() {
+    let mut original = Vec::new();
+    for i in 0..40_000 {
+        original.push(if i % 97 == 0 { b'b' } else { b'a' });
+    }
+    let packed = deflate(&original);
+    assert_eq!(inflate(&packed).expect("inflate"), original);
+    assert_eq!(btype(&packed), 2, "skewed frequencies should pick dynamic");
+    assert!(
+        packed.len() < original.len() / 20,
+        "skewed text should compress below 5%: {} vs {}",
+        packed.len(),
+        original.len()
+    );
+}
+
+#[test]
+fn deflate_dynamic_round_trip_long_zero_runs() {
+    let mut original = Vec::new();
+    original.extend(std::iter::repeat_n(0u8, 5_000));
+    original.extend_from_slice(b"marker");
+    original.extend(std::iter::repeat_n(0u8, 10));
+    original.extend(std::iter::repeat_n(0u8, 3));
+    original.extend(std::iter::repeat_n(0u8, 140));
+    original.extend(std::iter::repeat_n(0u8, 200));
+    original.extend_from_slice(b"end");
+    let packed = deflate(&original);
+    assert_eq!(inflate(&packed).expect("inflate"), original);
+    assert_eq!(btype(&packed), 2, "long zero runs should pick dynamic");
+    assert!(
+        packed.len() < original.len() / 50,
+        "zero runs should compress below 2%: {} vs {}",
+        packed.len(),
+        original.len()
+    );
+}
+
+#[test]
+fn deflate_length_limited_tree_round_trip() {
+    // Fibonacci frequencies over 30 symbols: the optimal Huffman tree
+    // is deeper than 15 bits, so the encoder's frequency-halving retry
+    // must kick in (verified against zlib during development).
+    let mut original = Vec::new();
+    let (mut a, mut b) = (1u64, 1u64);
+    for sym in 0u8..30 {
+        for _ in 0..a {
+            original.push(sym);
+        }
+        let next = a + b;
+        a = b;
+        b = next;
+    }
+    let packed = deflate(&original);
+    assert_eq!(inflate(&packed).expect("inflate"), original);
+    assert_eq!(btype(&packed), 2);
+}
+
+#[test]
+fn deflate_all_256_byte_values_round_trip() {
+    let mut original = (0..=255u8).collect::<Vec<u8>>();
+    let copy = original.clone();
+    original.extend_from_slice(&copy);
+    let packed = deflate(&original);
+    assert_eq!(inflate(&packed).expect("inflate"), original);
+}
+
+#[test]
+fn deflate_incompressible_random_round_trip() {
+    let mut rng: u32 = 0x1234_5678;
+    let mut original = Vec::with_capacity(100_000);
+    for _ in 0..100_000 {
+        rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        original.push((rng >> 16) as u8);
+    }
+    let packed = deflate(&original);
+    assert_eq!(inflate(&packed).expect("inflate"), original);
+}
+
+#[test]
+fn deflate_tiny_input_picks_fixed_block() {
+    let packed = deflate(b"hi");
+    assert_eq!(inflate(&packed).expect("inflate"), b"hi".to_vec());
+    assert_eq!(btype(&packed), 1, "tiny input should keep the fixed block");
+}
+
 #[test]
 fn inflate_output_cap() {
     // Highly compressible data: a small stream that inflates large is

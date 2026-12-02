@@ -28,6 +28,9 @@ pub struct Cli {
     pub launch: bool,
     /// Install over a foreign non-empty target folder.
     pub force: bool,
+    /// Re-extract the payload over our own existing install (no
+    /// uninstall round-trip, no downgrade guard).
+    pub repair: bool,
     /// --log <path>: session log location (default: temp folder).
     pub log_path: Option<PathBuf>,
     /// --extract target directory.
@@ -51,6 +54,7 @@ impl Default for Cli {
             verbose: 0,
             launch: false,
             force: false,
+            repair: false,
             log_path: None,
             extract_to: None,
             log_to_install_dir: false,
@@ -83,6 +87,7 @@ Options:\n\
   --launch                Launch the program after install\n\
   --log-to-install-dir    Also write the session log into the install folder\n\
   --force                 Install over an existing folder that is not ours\n\
+  --repair                Re-extract the payload over our existing install (no uninstall round-trip)\n\
   --log <path>            Write the session log here (default: temp folder)\n\
   --to <dir>              Target directory for --extract\n\
   --silent                No prompts or windows\n\
@@ -110,6 +115,10 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--json" => cli.json = true,
             "--dry-run" => cli.dry_run = true,
             "--force" => cli.force = true,
+            "--repair" => {
+                cli.repair = true;
+                cli.action = Action::Install;
+            }
             "--verbose" => cli.verbose = cli.verbose.max(1),
             "--debug" => cli.verbose = cli.verbose.max(2),
             "--trace" => cli.verbose = cli.verbose.max(3),

@@ -5,7 +5,7 @@ use crate::{
     build_install_plan, build_uninstall_plan, capture_association_records, classify_target,
     compare_versions, install_json, long_path_warnings, parse_install_json, remove_associations,
     space_ok, synth_association_records, unpack_archive, AssociationRecord, InstallPlan,
-    InstallerConfig, RegistryStore, Scope, TargetState, UninstallPlan,
+    InstalledRecord, InstallerConfig, RegistryStore, Scope, TargetState, UninstallPlan,
 };
 use std::fs;
 use std::io;
@@ -105,6 +105,9 @@ pub struct InstallCtx<'a> {
     pub dry_run: bool,
     /// Allow installing over a foreign (not-ours) non-empty directory.
     pub force: bool,
+    /// Re-extract the payload over an existing install of ours without
+    /// the uninstall round-trip (skips the downgrade guard).
+    pub repair: bool,
     /// Cancellation flag, checked between files.
     pub cancel: Option<&'a AtomicBool>,
     /// Progress callback (file name, counts, bytes).
@@ -227,6 +230,46 @@ impl InstallLog {
     }
 }
 
+/// Version-aware upgrade description for a target that is already ours:
+/// refuse a downgrade without an explicit force, describe everything
+/// else honestly in the log.
+fn upgrade_or_refuse(
+    prior_record: Option<&InstalledRecord>,
+    version: &str,
+    force: bool,
+    log: &mut InstallLog,
+) -> io::Result<()> {
+    let prior = prior_record.and_then(|r| r.version.clone());
+    if let Some(prior) = prior {
+        use std::cmp::Ordering;
+        match compare_versions(version, &prior) {
+            Ordering::Less if !force => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "downgrade refused: version {prior} is installed and this installer is {version}; reinstall the newer version or use --force to downgrade"
+                    ),
+                ));
+            }
+            Ordering::Less => {
+                log.line(&format!("downgrading from {prior} to {version} (--force)"));
+            }
+            Ordering::Equal => {
+                log.line(&format!("reinstalling {version} over itself"));
+            }
+            Ordering::Greater => {
+                log.line(&format!(
+                    "existing install found; upgrading from {prior} to {version}"
+                ));
+            }
+        }
+    } else {
+        // Pre-version-tracking record: behave as before.
+        log.line("existing install found; upgrading in place");
+    }
+    Ok(())
+}
+
 /// Full install operation with context (collision + disk-space checks,
 /// cancellation, progress). `perform_install` is the plain wrapper.
 #[allow(clippy::too_many_arguments)]
@@ -295,40 +338,13 @@ pub fn perform_install_full(
                 ));
             }
             TargetState::Ours => {
-                // Version-aware upgrade: refuse a downgrade without an
-                // explicit --force, describe everything else honestly.
-                let prior = prior_record.as_ref().and_then(|r| r.version.clone());
-                if let Some(prior) = prior {
-                    use std::cmp::Ordering;
-                    match compare_versions(&cfg.version, &prior) {
-                        Ordering::Less if !ctx.force => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                format!(
-                                    "downgrade refused: version {prior} is installed and this installer is {}; reinstall the newer version or use --force to downgrade",
-                                    cfg.version
-                                ),
-                            ));
-                        }
-                        Ordering::Less => {
-                            log.line(&format!(
-                                "downgrading from {prior} to {} (--force)",
-                                cfg.version
-                            ));
-                        }
-                        Ordering::Equal => {
-                            log.line(&format!("reinstalling {} over itself", cfg.version));
-                        }
-                        Ordering::Greater => {
-                            log.line(&format!(
-                                "existing install found; upgrading from {prior} to {}",
-                                cfg.version
-                            ));
-                        }
-                    }
+                // Repair re-extracts over our own install without the
+                // uninstall round-trip; version history is irrelevant
+                // when the payload is being restored as-is.
+                if ctx.repair {
+                    log.line(&format!("repairing installation (version {})", cfg.version));
                 } else {
-                    // Pre-version-tracking record: behave as before.
-                    log.line("existing install found; upgrading in place");
+                    upgrade_or_refuse(prior_record.as_ref(), &cfg.version, ctx.force, log)?;
                 }
             }
             _ => {}

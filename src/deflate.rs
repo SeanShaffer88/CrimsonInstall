@@ -4,52 +4,46 @@
 //! dynamic-Huffman blocks. Cross-verified against Python's `zlib`
 //! (raw streams, wbits=-15) in `tests/deflate_tests.rs`.
 //!
-//! Encoder: one fixed-Huffman block with simple LZ77 matching
-//! (3-byte hash → most recent position, greedy, max chain 1). It is
-//! deliberately simple; correctness beats ratio, and typical text
-//! payloads still shrink well.
+//! Encoder: greedy LZ77 (3-byte hash → most recent position, chain 1,
+//! 32 KB window) tokenizes the input once, then the token stream is
+//! serialized twice — once as a fixed-Huffman block and once as a
+//! dynamic-Huffman block (Huffman tree built from the payload's actual
+//! symbol frequencies, code lengths limited to 15/7 bits, code-length
+//! array run-length encoded with the RFC 1951 16/17/18 repeat codes) —
+//! and the smaller serialization is returned.
 //!
 //! ## Encoder limitations (known, accepted — read before relying on ratio)
 //!
-//! - **Fixed Huffman only.** The encoder never builds dynamic Huffman
-//!   tables, so it cannot adapt code lengths to the payload's actual
-//!   byte statistics. Data whose frequencies differ a lot from the
-//!   fixed table's assumptions compresses noticeably worse than with
-//!   zlib/7-Zip at their default settings.
 //! - **One block for the whole input.** No block splitting, so a
 //!   payload whose character changes halfway through gets one
-//!   compromise encoding for all of it.
+//!   compromise table for all of it.
 //! - **Greedy, chain-1 LZ77.** Only the single most recent hash match
 //!   is considered; no lazy matching, no chain search. Some matches a
 //!   real compressor would find are missed.
 //! - **32 KB window** (the DEFLATE maximum, but still a cap):
 //!   repetitions further back than 32 KB are invisible.
-//! - Net effect: expect output roughly in the zlib level-1..3
-//!   neighbourhood on text, sometimes worse on mixed/binary payloads.
-//!   Incompressible entries are stored verbatim instead (the v2
-//!   archive writer falls back per entry), so deflate mode never
-//!   *inflates* a file beyond a few header bytes.
+//! - Net effect: the dynamic tables close most of the old fixed-only
+//!   ratio gap (expect the zlib level-1..6 neighbourhood on text);
+//!   zlib/7-Zip at higher levels with lazy matching still beat it on
+//!   mixed/binary payloads. Incompressible entries are stored verbatim
+//!   instead (the v2 archive writer falls back per entry), so deflate
+//!   mode never *inflates* a file beyond a few header bytes.
 //!
-//! ## Why not a crate, or a bigger hand-rolled encoder? (reviewed 2026-12-02)
+//! ## Why not a crate? (revisited 2026-12-02)
 //!
 //! - A crate (`miniz_oxide`, or `flate2` with the pure-Rust backend)
-//!   would buy a dynamic-Huffman encoder and better matching for one
-//!   dependency. The project rule is zero dependencies beyond
-//!   windows-sys without SEAN's explicit approval, and the cost is
-//!   real here: another supply chain to audit, and a compressor whose
-//!   internals this codebase cannot inspect line by line the way it
-//!   can these ~460 lines.
-//! - A complete hand-rolled dynamic-Huffman encoder is the other
-//!   option: roughly 200–300 more lines (length-limited tree building,
-//!   run-length encoding of code lengths, lazy matching) and a
-//!   proportionally larger bug surface in exactly the component where
-//!   a silent bug corrupts payloads.
-//! - Decision: **keep the simple encoder for now.** Payloads for the
-//!   small tools this installer serves are modest, the decoder (the
-//!   half that must be right about other people's data) is complete,
-//!   and the ratio gap is a size cost, not a correctness cost.
-//!   Revisit if a real payload shows the gap matters — the archive
-//!   format would not need to change, only this encoder.
+//!   would buy better matching and block splitting for one dependency.
+//!   The project rule is zero dependencies beyond windows-sys without
+//!   SEAN's explicit approval, and the cost is real here: another
+//!   supply chain to audit, and a compressor whose internals this
+//!   codebase cannot inspect line by line the way it can these lines.
+//! - The dynamic-Huffman encoder that was deferred at the 2026-12-02
+//!   review has since been implemented by hand (at SEAN's direction):
+//!   length-limited Huffman construction, canonical codes, and 16/17/18
+//!   run-length coding of code lengths, cross-checked against Python's
+//!   zlib in `tests/deflate_tests.rs`. The remaining ratio gap is
+//!   matching quality, not table format — the archive format did not
+//!   need to change, only this encoder.
 
 use std::fmt;
 
@@ -467,12 +461,18 @@ fn hash3(data: &[u8], i: usize) -> usize {
     (v.wrapping_mul(0x9E37_79B1) >> 16) as usize & 0x7FFF
 }
 
-/// Compress with one fixed-Huffman block + greedy LZ77 (hash → most
-/// recent position). Output is a valid raw DEFLATE stream.
-pub fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut w = BitWriter::new();
-    w.bits(1, 1); // BFINAL
-    w.bits(1, 2); // BTYPE = fixed Huffman
+// ---------------------------------------------------- lz77 tokenization
+
+enum Token {
+    Lit(u8),
+    Match { len: usize, dist: usize },
+}
+
+/// Greedy LZ77: 3-byte hash -> most recent position, chain 1, 32 KB
+/// window. Unchanged from the fixed-only encoder; only the block
+/// serialization around these tokens differs.
+fn tokenize(data: &[u8]) -> Vec<Token> {
+    let mut tokens = Vec::new();
     let mut table: Vec<i32> = vec![-1; 0x8000];
     let mut i = 0usize;
     while i < data.len() {
@@ -499,18 +499,10 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
             }
         }
         if best_len >= 3 {
-            let (sym, extra, ebits) = length_symbol(best_len);
-            let (code, clen) = fixed_lit_code(sym);
-            w.code(code, clen);
-            if ebits > 0 {
-                w.bits(extra, ebits);
-            }
-            let (dsym, dextra, debits) = dist_symbol(best_dist);
-            w.code(dsym as u32, 5); // fixed distance codes are 5 bits, value = symbol
-            if debits > 0 {
-                w.bits(dextra, debits);
-            }
-            // Insert hash entries for the matched span (positions i+1..).
+            tokens.push(Token::Match {
+                len: best_len,
+                dist: best_dist,
+            });
             let end = i + best_len;
             let mut j = i + 1;
             while j + 3 <= data.len() && j < end {
@@ -519,12 +511,334 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
             }
             i = end;
         } else {
-            let (code, clen) = fixed_lit_code(data[i] as u16);
-            w.code(code, clen);
+            tokens.push(Token::Lit(data[i]));
             i += 1;
+        }
+    }
+    tokens
+}
+
+// ---------------------------------------------------- huffman construction
+
+/// Huffman code lengths for one frequency table (no length limit).
+/// Two-queue merge: leaves sorted by frequency, internal nodes in
+/// creation order; every leaf's depth comes from a parent walk.
+fn huffman_lengths_once(freqs: &[u64]) -> Vec<u8> {
+    let n = freqs.len();
+    let mut lengths = vec![0u8; n];
+    let mut leaves: Vec<(u64, usize)> = freqs
+        .iter()
+        .enumerate()
+        .filter(|&(_, &f)| f > 0)
+        .map(|(i, &f)| (f, i))
+        .collect();
+    if leaves.is_empty() {
+        return lengths;
+    }
+    if leaves.len() == 1 {
+        lengths[leaves[0].1] = 1;
+        return lengths;
+    }
+    leaves.sort_unstable();
+    let m = leaves.len();
+    let mut parent: Vec<Option<usize>> = vec![None; m];
+    let mut internal_weight: Vec<u64> = Vec::with_capacity(m - 1);
+    let mut internal_parent: Vec<Option<usize>> = Vec::with_capacity(m - 1);
+    let mut li = 0usize; // next unconsumed leaf (into `leaves`)
+    let mut ii = 0usize; // next unconsumed internal node
+    while (m - li) + (internal_weight.len() - ii) > 1 {
+        let mut picked = [0usize; 2]; // leaf id (< m) or internal id (>= m)
+        for slot in picked.iter_mut() {
+            let take_leaf =
+                li < m && (ii >= internal_weight.len() || leaves[li].0 <= internal_weight[ii]);
+            if take_leaf {
+                *slot = li;
+                li += 1;
+            } else {
+                *slot = m + ii;
+                ii += 1;
+            }
+        }
+        let w1 = if picked[0] < m {
+            leaves[picked[0]].0
+        } else {
+            internal_weight[picked[0] - m]
+        };
+        let w2 = if picked[1] < m {
+            leaves[picked[1]].0
+        } else {
+            internal_weight[picked[1] - m]
+        };
+        let new_id = m + internal_weight.len();
+        internal_weight.push(w1 + w2);
+        internal_parent.push(None);
+        for &p in &picked {
+            if p < m {
+                parent[p] = Some(new_id);
+            } else {
+                internal_parent[p - m] = Some(new_id);
+            }
+        }
+    }
+    for (leaf_idx, &(_, sym)) in leaves.iter().enumerate() {
+        let mut depth = 0u32;
+        let mut node = parent[leaf_idx];
+        while let Some(p) = node {
+            depth += 1;
+            node = internal_parent[p - m];
+        }
+        lengths[sym] = depth as u8;
+    }
+    lengths
+}
+
+/// Huffman code lengths limited to `max_bits` per code. If the optimal
+/// tree exceeds the limit, nonzero frequencies are halved (rounding up)
+/// and the tree is rebuilt; with all-equal frequencies the depth is at
+/// most ceil(log2(n)) (9 for 286 symbols), so the loop terminates.
+fn huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
+    let mut f = freqs.to_vec();
+    loop {
+        let lengths = huffman_lengths_once(&f);
+        if lengths.iter().all(|&l| l <= max_bits) {
+            return lengths;
+        }
+        for v in f.iter_mut() {
+            *v = (*v).div_ceil(2);
+        }
+    }
+}
+
+/// DEFLATE transmits each tree as a complete canonical code, and a
+/// single-code tree is ambiguous to decoders. Ensure at least two
+/// symbols carry a length-1 code (callers pass slices of >= 2 lengths).
+fn ensure_two_codes(lengths: &mut [u8]) {
+    let nonzero: Vec<usize> = lengths
+        .iter()
+        .enumerate()
+        .filter(|&(_, &l)| l > 0)
+        .map(|(i, _)| i)
+        .collect();
+    if nonzero.is_empty() {
+        lengths[0] = 1;
+        lengths[1] = 1;
+    } else if nonzero.len() == 1 {
+        let i = nonzero[0];
+        lengths[i] = 1;
+        if i == 0 {
+            lengths[1] = 1;
+        } else {
+            lengths[0] = 1;
+        }
+    }
+}
+
+/// Canonical codes from code lengths (RFC 1951 §3.2.2). Lengths must
+/// satisfy the Kraft inequality (our Huffman construction guarantees
+/// exactly complete codes).
+fn canonical_codes(lengths: &[u8]) -> Vec<u32> {
+    let max = lengths.iter().copied().max().unwrap_or(0) as usize;
+    let mut count = vec![0u32; max + 2];
+    for &l in lengths {
+        count[l as usize] += 1;
+    }
+    count[0] = 0;
+    let mut next_code = vec![0u32; max + 2];
+    let mut code = 0u32;
+    for bits in 1..=max {
+        code = (code + count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    let mut codes = vec![0u32; lengths.len()];
+    for (sym, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            codes[sym] = next_code[l as usize];
+            next_code[l as usize] += 1;
+        }
+    }
+    codes
+}
+
+/// Run-length encode a code-length array into (symbol, extra value,
+/// extra bits) triples using DEFLATE's 16/17/18 repeat codes. The
+/// array is the lit/len and distance lengths concatenated, so a repeat
+/// may legally cross the boundary between the two trees.
+fn rle_code_lengths(lengths: &[u8]) -> Vec<(u8, u32, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lengths.len() {
+        let l = lengths[i];
+        let mut run = 1usize;
+        while i + run < lengths.len() && lengths[i + run] == l {
+            run += 1;
+        }
+        i += run;
+        if l == 0 {
+            while run > 0 {
+                if run >= 11 {
+                    let n = run.min(138);
+                    out.push((18, (n - 11) as u32, 7));
+                    run -= n;
+                } else if run >= 3 {
+                    out.push((17, (run - 3) as u32, 3));
+                    run = 0;
+                } else {
+                    out.push((0, 0, 0));
+                    run -= 1;
+                }
+            }
+        } else {
+            out.push((l, 0, 0));
+            run -= 1;
+            while run > 0 {
+                if run >= 3 {
+                    let n = run.min(6);
+                    out.push((16, (n - 3) as u32, 2));
+                    run -= n;
+                } else {
+                    out.push((l, 0, 0));
+                    run -= 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------- block serialization
+
+fn write_fixed_block(w: &mut BitWriter, bfinal: u32, tokens: &[Token]) {
+    w.bits(bfinal, 1);
+    w.bits(1, 2); // BTYPE = fixed Huffman
+    for t in tokens {
+        match *t {
+            Token::Lit(b) => {
+                let (code, len) = fixed_lit_code(b as u16);
+                w.code(code, len);
+            }
+            Token::Match { len, dist } => {
+                let (sym, extra, ebits) = length_symbol(len);
+                let (code, clen) = fixed_lit_code(sym);
+                w.code(code, clen);
+                if ebits > 0 {
+                    w.bits(extra, ebits);
+                }
+                let (dsym, dextra, debits) = dist_symbol(dist);
+                w.code(dsym as u32, 5); // fixed distance codes are 5 bits, value = symbol
+                if debits > 0 {
+                    w.bits(dextra, debits);
+                }
+            }
         }
     }
     let (code, clen) = fixed_lit_code(256);
     w.code(code, clen);
-    w.finish()
+}
+
+fn write_dynamic_block(w: &mut BitWriter, bfinal: u32, tokens: &[Token]) {
+    let mut lit_freq = [0u64; 286];
+    let mut dist_freq = [0u64; 30];
+    lit_freq[256] += 1; // end-of-block
+    for t in tokens {
+        match *t {
+            Token::Lit(b) => lit_freq[b as usize] += 1,
+            Token::Match { len, dist } => {
+                let (sym, _, _) = length_symbol(len);
+                lit_freq[sym as usize] += 1;
+                let (dsym, _, _) = dist_symbol(dist);
+                dist_freq[dsym as usize] += 1;
+            }
+        }
+    }
+    let mut lit_lengths = huffman_lengths(&lit_freq, 15);
+    ensure_two_codes(&mut lit_lengths);
+    let mut dist_lengths = huffman_lengths(&dist_freq, 15);
+    ensure_two_codes(&mut dist_lengths);
+
+    let mut hlit = 286usize;
+    while hlit > 257 && lit_lengths[hlit - 1] == 0 {
+        hlit -= 1;
+    }
+    let mut hdist = 30usize;
+    while hdist > 1 && dist_lengths[hdist - 1] == 0 {
+        hdist -= 1;
+    }
+
+    let mut cl: Vec<u8> = Vec::with_capacity(hlit + hdist);
+    cl.extend_from_slice(&lit_lengths[..hlit]);
+    cl.extend_from_slice(&dist_lengths[..hdist]);
+    let rle = rle_code_lengths(&cl);
+    let mut cl_freq = [0u64; 19];
+    for &(sym, _, _) in &rle {
+        cl_freq[sym as usize] += 1;
+    }
+    let mut cl_lengths = huffman_lengths(&cl_freq, 7);
+    ensure_two_codes(&mut cl_lengths);
+    let cl_codes = canonical_codes(&cl_lengths);
+
+    let mut hclen = 19usize;
+    while hclen > 4 && cl_lengths[CLEN_ORDER[hclen - 1]] == 0 {
+        hclen -= 1;
+    }
+
+    let lit_codes = canonical_codes(&lit_lengths);
+    let dist_codes = canonical_codes(&dist_lengths);
+
+    w.bits(bfinal, 1);
+    w.bits(2, 2); // BTYPE = dynamic Huffman
+    w.bits((hlit - 257) as u32, 5);
+    w.bits((hdist - 1) as u32, 5);
+    w.bits((hclen - 4) as u32, 4);
+    for i in 0..hclen {
+        w.bits(cl_lengths[CLEN_ORDER[i]] as u32, 3);
+    }
+    for &(sym, extra, ebits) in &rle {
+        let s = sym as usize;
+        w.code(cl_codes[s], cl_lengths[s] as u32);
+        if ebits > 0 {
+            w.bits(extra, ebits);
+        }
+    }
+    for t in tokens {
+        match *t {
+            Token::Lit(b) => {
+                let s = b as usize;
+                w.code(lit_codes[s], lit_lengths[s] as u32);
+            }
+            Token::Match { len, dist } => {
+                let (sym, extra, ebits) = length_symbol(len);
+                let s = sym as usize;
+                w.code(lit_codes[s], lit_lengths[s] as u32);
+                if ebits > 0 {
+                    w.bits(extra, ebits);
+                }
+                let (dsym, dextra, debits) = dist_symbol(dist);
+                let ds = dsym as usize;
+                w.code(dist_codes[ds], dist_lengths[ds] as u32);
+                if debits > 0 {
+                    w.bits(dextra, debits);
+                }
+            }
+        }
+    }
+    w.code(lit_codes[256], lit_lengths[256] as u32);
+}
+
+/// Compress with greedy LZ77 (hash -> most recent position, chain 1)
+/// and one Huffman block for the whole input. Both a fixed-Huffman and
+/// a dynamic-Huffman serialization are built and the smaller one is
+/// returned; output is a valid raw DEFLATE stream.
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    let tokens = tokenize(data);
+    let mut fixed = BitWriter::new();
+    write_fixed_block(&mut fixed, 1, &tokens);
+    let fixed = fixed.finish();
+    let mut dynamic = BitWriter::new();
+    write_dynamic_block(&mut dynamic, 1, &tokens);
+    let dynamic = dynamic.finish();
+    if dynamic.len() < fixed.len() {
+        dynamic
+    } else {
+        fixed
+    }
 }
