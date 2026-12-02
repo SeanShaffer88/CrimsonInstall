@@ -25,5 +25,41 @@
 | Session log | `%TEMP%\<Prog>-install.log`, names/lengths only | `src/install.rs` |
 | No telemetry/cloud | No network code anywhere | — |
 
+| Packager mode (v0.2.0): one command packages any project, no recompile | Appended bundle (archive + `.crimson/config.toml` / `.crimson/license.txt` + 32-byte CRC footer) read at startup with embedded fallback; `pack` / `inspect` / `strip` subcommands; AI contract in `docs/AI_PACKAGING.md` | `src/bundle.rs`, `src/config.rs`, `tests/pack_tests.rs` |
+
 Deviations: none from the brief. Chrome choice (minimal chrome over
 borderless) is justified in the README, as the brief allowed.
+
+## v0.3.0 suggestion batch → implementation
+
+| Suggestion | State | Where |
+|---|---|---|
+| 1. Field verification | **Prepared only** — run-sheet + post-condition script written; runtime stays Unverified until a person runs it | `docs/FIELD_VERIFICATION.md`, `scripts/field-verify.ps1` |
+| 2. Integration tests + plans as data + dry-run asserts | Implemented — plan exposes files/shortcuts/registry/Run as data; tests assert post-conditions, dry-run touches nothing | `src/lib.rs` (`build_install_plan`), `tests/v03_tests.rs` |
+| 3. Cancel during extraction | Implemented — AtomicBool checked between files, rollback of this run's files, GUI Cancel button, cancel test via after-file hook | `src/install.rs`, `src/main.rs`, `tests/v03_tests.rs` |
+| 4. Configurable header + window title | Implemented — `built_by` (empty hides), `window_title` | `src/lib.rs`, `build.rs`, GUI |
+| 5. Custom icon | Implemented for template mode (`icon_file`); pack mode keeps the stub's icon (documented) | `build.rs`, `docs/AI_PACKAGING.md` |
+| 6. Progress detail | Implemented — callback carries file/files/bytes; GUI detail line, CLI `--verbose` lines, `--json` final summary only | `src/install.rs`, `src/main.rs` |
+| 7. Post-install actions | Implemented — Launch now / Open install folder / View log; failure view View log + Copy log path | GUI View 3 |
+| 8. License viewer | Implemented — Read here swaps to a read-only in-window view with Back; editor link kept | GUI View 1 / license view |
+| 9. Richer installer.toml | Implemented — `install_dir_name`, `default_*`, `min_windows_build` (GetVersionExW check), `success_message` / `failure_message`; parser + serializer + schema doc updated | `src/lib.rs`, `src/bundle.rs`, `build.rs` |
+| 9b. File associations / extra registered files | **Deferred (doc only)** — noted as planned, not built, per SEAN's "later" | `docs/AI_PACKAGING.md` |
+| 10. Multiple executables | Implemented — `[[extra_shortcut]]` repeated-section syntax (chosen over full array-of-tables); extras get shortcuts only, recorded in `install.json`, removed on uninstall; parse/plan/uninstall tests | `src/lib.rs`, `src/install.rs` |
+| 11. Optional compression | Implemented — hand-rolled inflate + fixed-Huffman LZ77 encoder; archive v2 per-entry flag; v1 compat fixture test; Python-zlib fixtures embedded with provenance; Rust→Python direction checked in the gate; bundle format v2 accepts v1 | `src/deflate.rs`, `src/lib.rs`, `src/bundle.rs`, `tests/deflate_tests.rs` |
+| 12. Collision + disk space | Implemented — `classify_target` (Fresh/Ours/Foreign), GUI warning view, CLI `--force`; `GetDiskFreeSpaceExW`, required = total × 1.1, pure `space_ok` tested with injected values | `src/lib.rs`, `src/install.rs`, `src/win.rs`, GUI |
+| 13. Uninstall confirmation + `--log` | Implemented — GUI confirm lists will/won't-remove from `install.json`; `--uninstall --dry-run` prints the same; `--log <path>` global | `src/main.rs`, `src/cli.rs` |
+| 14. PE VERSIONINFO | Implemented — `build.rs` generates it from the config (description, product, versions padded to 4 parts, company, original filename); gate greps the built exe | `build.rs` |
+| 15. Program-named demo copy | Implemented — `build-release.ps1` also stages `<ProgramName>-v<Version>-x64-Setup.exe`; canonical 3-asset shape unchanged | `scripts/build-release.ps1` |
+| 16. Portable mode | Implemented — `extract <exe> --to <dir> [--json]` + `--extract` parity; payload only | `src/bundle.rs`, `src/main.rs` |
+| 17. Signing note | Implemented — README "Unsigned by design" | `README.md` |
+| 18. README walkthrough + Gotchas | Implemented — "How I use this for my own projects", "Gotchas" | `README.md` |
+| 19. Version 0.3.0 + CHANGELOG | Implemented | repo-wide |
+
+DevTools library check (SEAN's direction, 2026-12-01): the local
+DevTools clone was searched for DEFLATE/compression, CRC/SHA,
+installer/COM patterns and field-test harnesses — it is a
+docs/contracts library with no reusable code for those pieces, so they
+are hand-rolled as briefed. Patterns that WERE followed and credited:
+asset naming + verify discipline and the `extract` command precedent
+(`docs/08-packaging-seanpak.md`), release verification discipline
+(`docs/09-release-and-verification.md`).

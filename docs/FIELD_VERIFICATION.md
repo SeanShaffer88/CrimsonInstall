@@ -1,0 +1,101 @@
+# FIELD VERIFICATION — CrimsonInstall run-sheet
+
+**Status: PREPARED, NOT RUN.** Nothing in this document is evidence until
+a person runs it on a real Windows PC and fills in the results table.
+`QUALITY.md` keeps the Windows runtime **Unverified** until then.
+
+Purpose: prove, on real Windows, what the host gate cannot — the GUI,
+UAC, COM shortcuts, registry writes, and uninstall (incl. self-delete)
+behaving as designed. Two accounts are needed because the two scopes
+exercise different code paths and different registry roots.
+
+## Setup
+
+- A Windows 10 or 11 PC (note the build number in the results table).
+- Two accounts:
+  - **Account A — standard user** (no admin rights).
+  - **Account B — administrator.**
+- The installer under test: `dist/CrimsonInstall-v<ver>-x64-Setup.exe`
+  (SampleApp demo) and/or a packed project exe.
+- Optional but recommended: `scripts/field-verify.ps1` from this repo.
+
+## Run 1 — per-user install (Account A, standard user)
+
+1. Double-click the Setup exe.
+   **Expected:** the window opens centered, charcoal background, white
+   text on the dark background (no white boxes behind labels), crimson
+   Continue button, "Built by Sean Shaffer" header (unless the project
+   config sets `built_by = ""`), program name / version / tagline shown.
+2. Click **Read here** on View 1.
+   **Expected:** the license text appears inside the window, read-only;
+   **Back** returns to View 1. The *View License Agreement* link still
+   opens the license in the default text editor.
+3. Continue → View 2. Leave scope on **Per-user**.
+   **Expected:** install path shows
+   `%LocalAppData%\Programs\<Program>`; no UAC prompt appears at any
+   point in this run.
+4. Leave Desktop + Start Menu checked; if the project shows them, also
+   check auto-start / tray / minimized. Click **Install**.
+   **Expected:** View 3 shows "Extracting <file> — N of M" with a moving
+   percentage; the window stays responsive; **Cancel** is visible.
+   Completion shows the success message (config `success_message` if
+   set) and the buttons **Launch now**, **Open install folder**,
+   **View log**, **Close**.
+5. Post-condition checks (or run the script):
+   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope user`
+   **Expected:** every line PASS — payload files present, `install.json`
+   matches the choices made (scope, shortcuts, autostart, tray,
+   minimized, `files[]`, `extra_shortcuts[]`), `.lnk` targets resolve,
+   Apps & Features entry exists under HKCU with an UninstallString
+   pointing at `Uninstall.exe`, Run value present iff auto-start was
+   checked.
+6. Click **Launch now** (or the Desktop shortcut).
+   **Expected:** the program starts; if tray/minimized were recorded, the
+   program's own startup reads them from `install.json` (see README,
+   "How I use this for my own projects").
+
+## Run 2 — uninstall (Account A)
+
+1. Start `Uninstall.exe` from the install folder with no arguments.
+   **Expected:** a confirmation listing what WILL be removed (install
+   dir + file count, shortcuts, registry entry, autostart entry) and
+   what will NOT (files outside the install dir, user data elsewhere).
+2. Confirm. Then run the script with `-Uninstall` already done manually,
+   or let the script drive it:
+   `... field-verify.ps1 -Program <Program> -Scope user -Uninstall`
+   **Expected:** install dir gone, shortcuts gone, Apps & Features entry
+   gone, Run value gone. `Uninstall.exe` schedules its own deletion at
+   reboot — if it alone remains, reboot and confirm the folder is gone.
+
+## Run 3 — system install (Account B, administrator)
+
+Repeat Run 1 with scope **System-wide**.
+**Expected differences:** a UAC prompt appears when Install is clicked
+(elevated relaunch); install path is `%ProgramFiles%\<Program>`; the
+Apps & Features entry lands under HKLM; shortcuts land in the shared
+Desktop / Start Menu. Verify with the script using `-Scope system`,
+then uninstall as in Run 2.
+
+## Run 4 — cancel + collision (either account)
+
+1. Start an install and click **Cancel** mid-extraction.
+   **Expected:** "Installation cancelled." is shown (plus the config
+   `failure_message` if set); the files extracted in that run are
+   removed; no `install.json` is written.
+2. Create a folder at the target path containing an unrelated file (no
+   `install.json`). Start the installer and choose that path.
+   **Expected:** a warning view offers **Overwrite** / **Abort**; Abort
+   changes nothing. (CLI equivalent: `--install` errors unless
+   `--force` is passed.)
+
+## Results table (fill in per run)
+
+| Date | Windows build | Installer version | Run | Result | Notes |
+|---|---|---|---|---|---|
+| | | | 1 — per-user install | | |
+| | | | 2 — uninstall | | |
+| | | | 3 — system install | | |
+| | | | 4 — cancel + collision | | |
+
+Attach the `crimson-verify.log` the script writes (Desktop by default)
+to any failure report.

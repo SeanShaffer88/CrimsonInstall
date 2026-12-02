@@ -1,0 +1,187 @@
+# AI Packaging Contract — CrimsonInstall Packager Mode
+
+**Schema version: v0.3.0** (bundle format version 2; version 1 bundles
+remain readable). This document is the exact contract for an AI operator
+packaging any of SEAN's Windows projects with CrimsonInstall. Follow it
+literally; report results in the terms it defines.
+
+Patterns in this contract — the
+`<Name>-v<Version>-x64-Setup.exe` asset naming, the verify-after-pack
+discipline, the `extract` command, per-user default scope, and the
+declared Windows-version floor — follow SEAN's DevTools library
+(`docs/08-packaging-seanpak.md`, `docs/09-release-and-verification.md`
+in github.com/SeanShaffer88/DevTools).
+
+## What you need
+
+1. **The stub.** One prebuilt CrimsonInstall exe. The release asset
+   `CrimsonInstall-v<ver>-x64-Setup.exe` **is** the stub — the same file
+   is also the SampleApp demo installer (it carries the demo project as
+   its build-time embedded fallback). Locally it also lives in the
+   CrimsonInstall repo at `dist/CrimsonInstall-v<ver>-x64-Setup.exe`.
+   A stub must carry **no appended bundle**: check with
+   `crimsoninstall inspect <stub>` → `bundle: no`. If it says yes, run
+   `crimsoninstall strip <file> --out <clean-stub.exe>` first.
+2. **The pack tool.** The same exe. `pack` / `inspect` / `strip` are pure
+   byte operations, so they work on any OS the binary runs on — including
+   the host-built CLI binary on a Linux build VM (`cargo build` produces
+   `target/debug/crimsoninstall` / `target/release/crimsoninstall`,
+   which packs Windows stubs identically). No Rust toolchain is needed
+   at packaging time when you already have a stub + a pack-capable binary.
+3. **The project**: a payload folder (the program's files, with the main
+   exe at its root) and a manifest (`installer.toml`, schema below).
+
+No other prerequisites. No network, no signing, no external crates.
+
+## Manifest schema (`installer.toml`)
+
+Flat `key = value` lines; `#` comments; strings in double quotes.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `program_name` | string (required, non-empty) | `SampleApp` | Display name; also the install folder name and Apps & Features name |
+| `version` | string | `1.0.0` | Project version shown in the installer and `install.json` |
+| `tagline` | string | *(empty)* | One line under the program name; also the shortcut description |
+| `exe_name` | string (required, non-empty) | `SampleApp.bat` | Payload file (relative to payload root) that shortcuts and Launch point at |
+| `publisher` | string | `Sean Shaffer` | Publisher recorded in `install.json` / Apps & Features |
+| `license_file` | string | `license.txt` | License file name; at pack time it is resolved relative to the manifest (unless `--license` is given) and embedded as the license shown by the installer |
+| `default_scope` | `user` \| `system` | `user` | Pre-selected install scope (`user` = `%LocalAppData%\Programs\<Prog>`, no UAC; `system` = `%ProgramFiles%\<Prog>`, UAC) |
+| `show_autostart` | bool | `false` | Show the "start at login" checkbox |
+| `show_tray` | bool | `false` | Show the "run in system tray" checkbox |
+| `show_minimized` | bool | `false` | Show the "start minimized to tray" checkbox |
+| `built_by` | string | `Built by Sean Shaffer` | View 1 header line; empty string hides it |
+| `window_title` | string | `<Program> Setup` | Window title |
+| `icon_file` | string (path) | `assets/icon.ico` | **Template mode only** — in pack mode the exe keeps the stub's icon |
+| `install_dir_name` | string | `program_name` | Install folder name (may differ from the display name) |
+| `default_desktop` | bool | `true` | Initial state of the Desktop shortcut checkbox |
+| `default_start_menu` | bool | `true` | Initial state of the Start Menu checkbox |
+| `default_autostart` | bool | `false` | Initial state of the auto-start checkbox |
+| `default_tray` | bool | `false` | Initial state of the tray checkbox |
+| `default_minimized` | bool | `false` | Initial state of the minimized checkbox |
+| `min_windows_build` | integer | `0` | Minimum Windows build (e.g. `22000` for Windows 11); `0` = no check. Install refuses below it with a clear message |
+| `success_message` | string | *(empty)* | Shown on the Done view instead of the default text |
+| `failure_message` | string | *(empty)* | Shown on the failure/cancelled view |
+| `compression` | `store` \| `deflate` | `store` | Payload compression. `deflate` = hand-rolled DEFLATE (archive format v2, per-entry flag; v1 archives still unpack) |
+
+Multiple executables — repeated sections (this is the implemented
+syntax; it is **not** TOML array-of-tables):
+
+```toml
+[[extra_shortcut]]
+exe = "Helper.exe"        # payload-relative path
+name = "Helper"           # shortcut display name
+desktop = true            # optional, default false
+start_menu = true         # optional, default false
+```
+
+Extras receive shortcuts only (the primary `exe_name` stays the Launch
+target), are recorded in `install.json` under `extra_shortcuts`, and
+their shortcuts are removed on uninstall.
+
+**Planned, not built:** file associations and extra registered files
+(per SEAN's direction these come later). Do not emit manifest keys for
+them; the parser ignores unknown keys today, and a future schema version
+will define them.
+
+## The one command
+
+```sh
+crimsoninstall pack \
+  --manifest <project>/installer.toml \
+  --payload  <project>/payload \
+  --stub     <stub.exe> \
+  --out      <Name>-v<Version>-x64-Setup.exe \
+  --json
+```
+
+- Output naming is mandatory: `<Name>-v<Version>-x64-Setup.exe`, where
+  Name/Version are the project's, from its manifest.
+- Flag overrides (applied over the manifest, and the *merged* result is
+  what gets embedded): `--name`, `--version`, `--exe`, `--tagline`,
+  `--license <file>`, `--scope user|system`, `--autostart`,
+  `--no-autostart`, `--tray`, `--minimized`.
+- `pack` refuses a stub that already carries a bundle, writes the output,
+  then **verifies its own output** (footer, CRC, archive listing, config
+  round-trip) before reporting success; on verification failure it
+  deletes the output and exits 3.
+- Exit codes: `0` ok · `2` usage error · `3` verification failed ·
+  `4` I/O error. With `--json`, stdout is one JSON object with `out`,
+  `size`, `sha256`, `stub_size`, `program_name`, `version`, `payload`
+  (path + size per file).
+
+## Verification you must run and report
+
+After packing, always:
+
+```sh
+crimsoninstall inspect <Name>-v<Version>-x64-Setup.exe --json
+```
+
+Report: `bundle: true`, the config `program_name` / `version` /
+`exe_name`, `crc_ok: true`, the payload listing (paths + sizes), and the
+output's `sha256`. A packed installer whose inspect output disagrees
+with the manifest is a failed pack — do not ship it.
+
+## How it works (so you can reason about failures)
+
+- Layout: `[stub PE][bundle archive][32-byte footer]`. The bundle is the
+  payload archive plus two virtual entries: `.crimson/config.toml`
+  (the merged manifest) and `.crimson/license.txt`.
+- At startup the installer reads its own tail: valid magic + length +
+  CRC → the bundle's config/payload/license win. Anything invalid → it
+  silently falls back to the stub's build-time embedded project.
+- Install extraction skips `.crimson/` entries — they are metadata,
+  never program files.
+- The installer copies itself into the install folder as
+  `Uninstall.exe`. **Size note:** that copy includes the bundle, so the
+  uninstaller of a packed install is as large as the whole Setup.exe.
+  Uninstall does not depend on the bundle (it reads `install.json` and
+  the registry), so this is a size cost, not a correctness issue.
+- `strip` removes a bundle and restores the stub byte-for-byte
+  (proven by test: pack → strip is an identity).
+
+## Known limitations (state these, don't hide them)
+
+- A packed exe keeps the **stub's icon and PE version metadata** —
+  per-project icons/metadata would need PE resource editing; that is
+  future work, not part of this contract. (Template-mode builds do get
+  per-project VERSIONINFO + `icon_file` from `build.rs`.)
+- A packed install into a non-empty folder that isn't a previous
+  install of the same project needs the user's Overwrite confirmation
+  (GUI) or `--force` (CLI); a previous install of ours upgrades in
+  place.
+- Output is **unsigned** (SEAN's standing rule: no signing unless
+  required). Windows SmartScreen will warn on first run.
+- The packed exe's Windows GUI/install behaviour is **Unverified**
+  until the packaged project is run on a real Windows PC; pack /
+  inspect / strip themselves are verified on the build host.
+
+## Portable mode: `extract`
+
+```sh
+crimsoninstall extract <Setup.exe> --to <dir> [--json]
+crimsoninstall --extract --to <dir>        # embedded project, no bundle file
+```
+
+Extracts the payload only — no registry writes, no shortcuts, no
+uninstaller, no `install.json`. This is the portable / run-once path
+for a project: unpack it anywhere and run the exe in place.
+
+## Worked example
+
+The repo carries a complete second project at `examples/second-project/`
+(manifest + license + a small payload; its manifest sets
+`compression = "deflate"`). Packaging it:
+
+```sh
+crimsoninstall pack \
+  --manifest examples/second-project/installer.toml \
+  --payload  examples/second-project/payload \
+  --stub     dist/CrimsonInstall-v0.3.0-x64-Setup.exe \
+  --out      SecondApp-v2.5-x64-Setup.exe --json
+crimsoninstall inspect SecondApp-v2.5-x64-Setup.exe --json
+```
+
+Expected inspect result: `bundle: true`, program `SecondApp`, version
+`2.5`, exe `SecondApp.bat`, payload listing `SecondApp.bat` and
+`data/note.txt`, `crc_ok: true`.
