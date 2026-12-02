@@ -400,6 +400,104 @@ pub fn null_hinstance() -> HINSTANCE {
     std::ptr::null_mut()
 }
 
+// ------------------------------------------------------- v0.3.0 helpers
+
+fn root_key(root: &str) -> HKEY {
+    if root == "HKLM" {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    }
+}
+
+/// Generic registry SZ write by root name ("HKCU"/"HKLM") — the platform
+/// side of the install plan's `RegistryWrite` entries.
+pub fn set_registry_sz(root: &str, key: &str, name: &str, value: &str) -> std::io::Result<()> {
+    set_sz(key, root_key(root), name, value)
+}
+
+pub fn set_registry_dword(root: &str, key: &str, name: &str, value: u32) -> std::io::Result<()> {
+    set_dword(key, root_key(root), name, value)
+}
+
+/// Set the HKCU Run value from a fully-formed command string (plan form).
+pub fn set_run_value_raw(name: &str, command: &str) -> std::io::Result<()> {
+    set_sz(RUN_KEY, HKEY_CURRENT_USER, name, command)
+}
+
+/// Running Windows build number (e.g. 22000 = Windows 11 21H2).
+/// GetVersionExW is deprecated but functional; our manifest declares
+/// the Windows 10/11 compatibility GUID, so it reports the true build.
+pub fn windows_build() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    unsafe {
+        let mut info: OSVERSIONINFOW = std::mem::zeroed();
+        info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+        if GetVersionExW(&mut info) != 0 {
+            info.dwBuildNumber
+        } else {
+            0
+        }
+    }
+}
+
+/// Free bytes on the volume that holds `path` (or its nearest ancestor).
+pub fn free_space(path: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut p = path.to_path_buf();
+    loop {
+        let w = wide_path(&p);
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                w.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(free);
+        }
+        if !p.pop() {
+            return None;
+        }
+    }
+}
+
+/// Put text on the clipboard (CF_UNICODETEXT) — used by "Copy log path".
+pub fn set_clipboard_text(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let wtext = wide(text);
+        let bytes = wtext.len() * 2;
+        let mut ok = false;
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if !h.is_null() {
+            let ptr = GlobalLock(h);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wtext.as_ptr() as *const u8, ptr as *mut u8, bytes);
+                GlobalUnlock(h);
+                let _ = EmptyClipboard();
+                if !SetClipboardData(13, h).is_null() {
+                    // CF_UNICODETEXT = 13; clipboard owns the memory now.
+                    ok = true;
+                }
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
 pub fn pcw(s: &[u16]) -> PCWSTR {
     s.as_ptr()
 }

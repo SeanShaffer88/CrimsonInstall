@@ -4,8 +4,7 @@
 
 use crimsoninstall::cli::{self, Action, Cli};
 use crimsoninstall::config;
-use crimsoninstall::install::{perform_install, perform_uninstall, InstallLog, InstallOptions};
-use crimsoninstall::Scope;
+use crimsoninstall::install::{perform_uninstall, InstallLog, InstallOptions};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,22 +34,42 @@ fn self_install_dir() -> Option<PathBuf> {
     }
 }
 
-fn run_cli(cli: &Cli) -> ExitCode {
-    let cfg = config::installer_config();
-    let (local, pf) = base_dirs();
-    let mut opts: InstallOptions = cli.options.clone();
-    if matches!(cli.action, Action::Install) && cli.options.custom_dir.is_none() {
-        // Default scope comes from installer.toml when --scope was not given
-        // explicitly; Cli default is User, config default wins only if the
-        // user did not pass --scope. We cannot distinguish here, so the
-        // config default is applied when it is System (the non-default).
-        if cfg.default_scope == Scope::System && opts.scope == Scope::User {
-            // Only honour config default; an explicit --scope user equal to
-            // the default is indistinguishable and yields the same plan in
-            // the sample config (default user).
-            opts.scope = cfg.default_scope;
-        }
+fn session_log_path(cli: &Cli, cfg: &crimsoninstall::InstallerConfig) -> PathBuf {
+    cli.log_path
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)))
+}
+
+/// Seed options from the config's `default_*` keys, then overlay the
+/// flags the user explicitly passed (tracked in `cli.touched`).
+fn effective_options(cli: &Cli, cfg: &crimsoninstall::InstallerConfig) -> InstallOptions {
+    let mut opts = InstallOptions::from_config(cfg);
+    if cli.touched.contains("scope") {
+        opts.scope = cli.options.scope;
     }
+    if cli.touched.contains("desktop") {
+        opts.desktop_shortcut = cli.options.desktop_shortcut;
+    }
+    if cli.touched.contains("start-menu") {
+        opts.start_menu_shortcut = cli.options.start_menu_shortcut;
+    }
+    if cli.touched.contains("autostart") {
+        opts.autostart = cli.options.autostart;
+    }
+    if cli.touched.contains("tray") {
+        opts.run_in_tray = cli.options.run_in_tray;
+    }
+    if cli.touched.contains("minimized") {
+        opts.start_minimized = cli.options.start_minimized;
+    }
+    opts.custom_dir = cli.options.custom_dir.clone();
+    opts
+}
+
+fn run_cli(cli: &Cli) -> ExitCode {
+    let cfg = config::active().cfg.clone();
+    let (local, pf) = base_dirs();
+    let opts: InstallOptions = effective_options(cli, &cfg);
     match cli.action {
         Action::Help => {
             println!("{}", cli::usage());
@@ -61,8 +80,19 @@ fn run_cli(cli: &Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Install => {
+            // Minimum Windows build gate (installer.toml).
             #[cfg(windows)]
             {
+                if cfg.min_windows_build > 0 {
+                    let build = crimsoninstall::win::windows_build();
+                    if build > 0 && build < cfg.min_windows_build {
+                        eprintln!(
+                            "this program needs Windows build {} or newer (this machine: {})",
+                            cfg.min_windows_build, build
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
                 if opts.scope.needs_elevation()
                     && !cli.dry_run
                     && !crimsoninstall::win::is_elevated()
@@ -75,19 +105,66 @@ fn run_cli(cli: &Cli) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            let log_path = std::env::temp_dir().join(format!("{}-install.log", cfg.program_name));
+            let log_path = session_log_path(cli, &cfg);
             let mut log = InstallLog::new(Some(log_path));
-            match perform_install(
+            // Disk space: measured on Windows against the resolved dir.
+            #[cfg(windows)]
+            let free_space = {
+                let dir_preview = crimsoninstall::resolve_install_dir(
+                    opts.scope,
+                    cfg.dir_name(),
+                    &local,
+                    &pf,
+                    opts.custom_dir.as_deref(),
+                );
+                crimsoninstall::win::free_space(&dir_preview)
+            };
+            #[cfg(not(windows))]
+            let free_space: Option<u64> = None;
+            let verbose = cli.verbose;
+            let mut progress = move |info: &crimsoninstall::install::ProgressInfo| {
+                if verbose >= 1 {
+                    println!("{}", info.describe());
+                }
+            };
+            let ctx = crimsoninstall::install::InstallCtx {
+                dry_run: cli.dry_run,
+                force: cli.force,
+                progress: Some(&mut progress),
+                free_space,
+                ..Default::default()
+            };
+            match crimsoninstall::install::perform_install_full(
                 &cfg,
                 &opts,
-                config::PAYLOAD_BLOB,
+                &config::active().payload,
                 &local,
                 &pf,
                 &self_exe(),
-                cli.dry_run,
+                ctx,
                 &mut log,
             ) {
                 Ok(report) => {
+                    if cli.dry_run {
+                        // Dry-run prints the whole plan and changes nothing.
+                        if cli.json {
+                            let plan_json = report
+                                .plan
+                                .as_ref()
+                                .map(crimsoninstall::install_plan_json)
+                                .unwrap_or_else(|| "{}".to_string());
+                            println!("{{\"ok\":true,\"dry_run\":true,\"plan\":{plan_json}}}");
+                        } else if !cli.silent {
+                            println!(
+                                "Dry run: would install {} to {} ({} files, {} bytes)",
+                                cfg.program_name,
+                                report.install_dir.display(),
+                                report.files_written.len(),
+                                report.plan.as_ref().map(|p| p.total_bytes).unwrap_or(0)
+                            );
+                        }
+                        return ExitCode::SUCCESS;
+                    }
                     if cli.json {
                         println!(
                             "{{\"ok\":true,\"install_dir\":\"{}\",\"files\":{},\"dry_run\":{}}}",
@@ -130,7 +207,26 @@ fn run_cli(cli: &Cli) -> ExitCode {
             if let Some(dir) = self_install_dir() {
                 opts2.custom_dir = Some(dir);
             }
-            let log_path = std::env::temp_dir().join(format!("{}-install.log", cfg.program_name));
+            if cli.dry_run {
+                // Print exactly what WOULD be removed; touch nothing.
+                let plan = crimsoninstall::install::uninstall_plan(
+                    &cfg,
+                    opts2.scope,
+                    &local,
+                    &pf,
+                    opts2.custom_dir.as_deref(),
+                );
+                if cli.json {
+                    println!(
+                        "{{\"ok\":true,\"dry_run\":true,\"uninstall\":{}}}",
+                        crimsoninstall::uninstall_plan_json(&plan)
+                    );
+                } else {
+                    print!("{}", crimsoninstall::uninstall_plan_text(&plan));
+                }
+                return ExitCode::SUCCESS;
+            }
+            let log_path = session_log_path(cli, &cfg);
             let mut log = InstallLog::new(Some(log_path));
             match perform_uninstall(
                 &cfg,
@@ -158,12 +254,56 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 }
             }
         }
+        Action::Extract => {
+            // Portable mode: payload only — no registry, no shortcuts,
+            // no uninstaller, no install.json.
+            let to = cli
+                .extract_to
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("{}-portable", cfg.program_name)));
+            match crimsoninstall::install::extract_payload(&config::active().payload, &to, false) {
+                Ok(files) => {
+                    if cli.json {
+                        println!(
+                            "{{\"ok\":true,\"extracted_to\":\"{}\",\"files\":{}}}",
+                            to.to_string_lossy().replace('\\', "\\\\"),
+                            files.len()
+                        );
+                    } else if !cli.silent {
+                        println!(
+                            "Extracted {} files of {} to {}",
+                            files.len(),
+                            cfg.program_name,
+                            to.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("extract failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Action::Gui => ExitCode::SUCCESS,
     }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Packager mode (v0.2.0): pack / inspect / strip / extract subcommands.
+    if matches!(
+        args.first().map(|s| s.as_str()),
+        Some("pack") | Some("inspect") | Some("strip") | Some("extract")
+    ) {
+        let (code, out) = crimsoninstall::bundle::run_bundle_cli(&args);
+        if code == crimsoninstall::bundle::EXIT_OK {
+            println!("{out}");
+        } else {
+            eprintln!("{out}");
+        }
+        return ExitCode::from(code);
+    }
     // Running as Uninstall.exe with no arguments: confirm + uninstall (GUI
     // prompt on Windows, plain CLI behaviour elsewhere).
     if args.is_empty()
@@ -218,6 +358,7 @@ fn main() -> ExitCode {
 mod gui {
     use super::*;
     use crimsoninstall::win;
+    use crimsoninstall::Scope;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -268,17 +409,37 @@ mod gui {
     const ID_TITLE: i32 = 401;
     const ID_SUBTITLE: i32 = 402;
     const ID_HEADING2: i32 = 403;
+    // v0.3.0 views + actions.
+    const ID_READ_HERE: i32 = 102;
+    const ID_LIC_EDIT: i32 = 110;
+    const ID_LIC_BACK: i32 = 111;
+    const ID_LIC_HEADING: i32 = 112;
+    const ID_DETAIL: i32 = 304;
+    const ID_CANCEL: i32 = 305;
+    const ID_OPEN_FOLDER: i32 = 306;
+    const ID_VIEW_LOG: i32 = 307;
+    const ID_COPY_LOG: i32 = 308;
+    const ID_WARN_TEXT: i32 = 500;
+    const ID_WARN_OVERWRITE: i32 = 501;
+    const ID_WARN_ABORT: i32 = 502;
 
     struct State {
         view1: Vec<HWND>,
         view2: Vec<HWND>,
         view3: Vec<HWND>,
+        view_l: Vec<HWND>,
+        view_w: Vec<HWND>,
         bg_brush: HBRUSH,
         crimson_brush: HBRUSH,
         surface_brush: HBRUSH,
         border_brush: HBRUSH,
         fonts: Vec<HFONT>,
         install_dir: PathBuf,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        progress_slot:
+            std::sync::Arc<std::sync::Mutex<Option<crimsoninstall::install::ProgressInfo>>>,
+        pending_opts: Option<InstallOptions>,
+        log_path: PathBuf,
     }
 
     fn w(s: &str) -> Vec<u16> {
@@ -351,9 +512,19 @@ mod gui {
     }
 
     pub fn confirm_uninstall() -> bool {
-        let cfg = config::installer_config();
-        let text = w(&format!("Remove {} and all its files?", cfg.program_name));
-        let cap = w(&cfg.program_name);
+        let cfg = config::active().cfg.clone();
+        // Detailed confirmation: exactly what will and will not go.
+        let (local, pf) = base_dirs();
+        let custom = self_install_dir();
+        let plan = crimsoninstall::install::uninstall_plan(
+            &cfg,
+            cfg.default_scope,
+            &local,
+            &pf,
+            custom.as_deref(),
+        );
+        let text = w(&crimsoninstall::uninstall_plan_text(&plan));
+        let cap = w(&format!("Uninstall {}", cfg.program_name));
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -391,8 +562,8 @@ mod gui {
                 lpszClassName: class_name.as_ptr(),
             };
             RegisterClassW(&wc);
-            let cfg = config::installer_config();
-            let title = w(&format!("{} Setup", cfg.program_name));
+            let cfg = config::active().cfg.clone();
+            let title = w(&cfg.title());
             // Centered, minimal chrome: caption + system menu + minimize only
             // (no resize / maximize). Borderless custom chrome was rejected:
             // it breaks keyboard/screen-reader window controls for no gain at
@@ -466,7 +637,7 @@ mod gui {
     }
 
     unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) -> Box<State> {
-        let cfg = config::installer_config();
+        let cfg = config::active().cfg.clone();
         let bg_brush = CreateSolidBrush(BG);
         let crimson_brush = CreateSolidBrush(CRIMSON);
         let surface_brush = CreateSolidBrush(SURFACE);
@@ -491,6 +662,8 @@ mod gui {
             view1: Vec::new(),
             view2: Vec::new(),
             view3: Vec::new(),
+            view_l: Vec::new(),
+            view_w: Vec::new(),
             bg_brush,
             crimson_brush,
             surface_brush,
@@ -504,13 +677,19 @@ mod gui {
                 button_font,
             ],
             install_dir: PathBuf::new(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pending_opts: None,
+            log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
         });
 
         // ---- View 1: Welcome & License
+        // Header is configurable (installer.toml `built_by`); an empty
+        // value hides the line entirely.
         let header = make_control(
             hwnd,
             "STATIC",
-            "Built by Sean Shaffer",
+            &cfg.built_by,
             SS_CENTER,
             0,
             18,
@@ -567,18 +746,79 @@ mod gui {
             "Continue",
             (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
             160,
-            258,
+            276,
             220,
             52,
             ID_CONTINUE,
+            hinst,
+        );
+        let read_here = make_control(
+            hwnd,
+            "BUTTON",
+            "Read here",
+            BS_OWNERDRAW as u32,
+            205,
+            218,
+            130,
+            34,
+            ID_READ_HERE,
             hinst,
         );
         set_font(header, header_font);
         set_font(subtitle, subtitle_font);
         set_font(license, link_font);
         set_font(cont, button_font);
-        for h in [header, title, subtitle, license, cont] {
+        set_font(read_here, body_font);
+        for h in [header, title, subtitle, license, cont, read_here] {
             st.view1.push(h);
+        }
+        if cfg.built_by.is_empty() {
+            ShowWindow(header, SW_HIDE);
+        }
+
+        // ---- License view (in-window reader; the editor link stays)
+        let lic_heading = make_control(
+            hwnd,
+            "STATIC",
+            "License Agreement",
+            0,
+            30,
+            16,
+            300,
+            30,
+            ID_LIC_HEADING,
+            hinst,
+        );
+        set_font(lic_heading, header_font);
+        let lic_text = config::active().license.replace('\n', "\r\n");
+        let lic_edit = make_control(
+            hwnd,
+            "EDIT",
+            &lic_text,
+            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_BORDER,
+            30,
+            52,
+            480,
+            268,
+            ID_LIC_EDIT,
+            hinst,
+        );
+        set_font(lic_edit, body_font);
+        let lic_back = make_control(
+            hwnd,
+            "BUTTON",
+            "Back",
+            BS_OWNERDRAW as u32,
+            205,
+            338,
+            130,
+            44,
+            ID_LIC_BACK,
+            hinst,
+        );
+        set_font(lic_back, body_font);
+        for h in [lic_heading, lic_edit, lic_back] {
+            st.view_l.push(h);
         }
 
         // ---- View 2: Installation & Configuration
@@ -749,8 +989,12 @@ mod gui {
         st.view2.push(heading);
         set_checked(radio_user, cfg.default_scope == Scope::User);
         set_checked(radio_sys, cfg.default_scope == Scope::System);
-        set_checked(chk_desktop, true);
-        set_checked(chk_menu, true);
+        // Checkbox defaults come from installer.toml `default_*` keys.
+        set_checked(chk_desktop, cfg.default_desktop);
+        set_checked(chk_menu, cfg.default_start_menu);
+        set_checked(chk_auto, cfg.default_autostart);
+        set_checked(chk_tray, cfg.default_tray);
+        set_checked(chk_min, cfg.default_minimized);
         if !cfg.show_autostart {
             ShowWindow(chk_auto, SW_HIDE);
         }
@@ -769,20 +1013,24 @@ mod gui {
             "Installing...",
             SS_CENTER,
             20,
-            118,
+            84,
             500,
             30,
             ID_STATUS,
             hinst,
         );
         set_font(status, subtitle_font);
+        let detail = make_control(
+            hwnd, "STATIC", "", SS_CENTER, 20, 118, 500, 28, ID_DETAIL, hinst,
+        );
+        set_font(detail, body_font);
         let progress = CreateWindowExW(
             0,
             PROGRESS_CLASSW,
             std::ptr::null(),
             WS_CHILD | WS_VISIBLE,
             70,
-            162,
+            156,
             400,
             24,
             hwnd,
@@ -790,57 +1038,153 @@ mod gui {
             hinst,
             std::ptr::null(),
         );
+        let cancel = make_control(
+            hwnd,
+            "BUTTON",
+            "Cancel",
+            BS_OWNERDRAW as u32,
+            205,
+            196,
+            130,
+            40,
+            ID_CANCEL,
+            hinst,
+        );
+        set_font(cancel, body_font);
+        let launch = make_control(
+            hwnd,
+            "BUTTON",
+            "Launch now",
+            BS_OWNERDRAW as u32,
+            30,
+            252,
+            150,
+            46,
+            ID_LAUNCH,
+            hinst,
+        );
+        set_font(launch, body_font);
+        let open_folder = make_control(
+            hwnd,
+            "BUTTON",
+            "Open install folder",
+            BS_OWNERDRAW as u32,
+            190,
+            252,
+            170,
+            46,
+            ID_OPEN_FOLDER,
+            hinst,
+        );
+        set_font(open_folder, body_font);
+        let view_log = make_control(
+            hwnd,
+            "BUTTON",
+            "View log",
+            BS_OWNERDRAW as u32,
+            370,
+            252,
+            140,
+            46,
+            ID_VIEW_LOG,
+            hinst,
+        );
+        set_font(view_log, body_font);
+        let copy_log = make_control(
+            hwnd,
+            "BUTTON",
+            "Copy log path",
+            BS_OWNERDRAW as u32,
+            190,
+            252,
+            170,
+            46,
+            ID_COPY_LOG,
+            hinst,
+        );
+        set_font(copy_log, body_font);
         let done = make_control(
             hwnd,
             "BUTTON",
             "Close",
             BS_OWNERDRAW as u32,
             160,
-            242,
+            322,
             220,
             50,
             ID_DONE,
             hinst,
         );
         set_font(done, button_font);
-        let launch = make_control(
+        for h in [
+            status,
+            detail,
+            progress,
+            cancel,
+            launch,
+            open_folder,
+            view_log,
+            copy_log,
+            done,
+        ] {
+            st.view3.push(h);
+        }
+
+        // ---- Collision warning view (foreign non-empty target)
+        let warn_text = make_control(hwnd, "STATIC", "", 0, 40, 70, 460, 130, ID_WARN_TEXT, hinst);
+        set_font(warn_text, body_font);
+        let warn_over = make_control(
             hwnd,
             "BUTTON",
-            "Launch",
+            "Overwrite",
             BS_OWNERDRAW as u32,
-            390,
-            244,
-            110,
-            46,
-            ID_LAUNCH,
+            60,
+            240,
+            180,
+            48,
+            ID_WARN_OVERWRITE,
             hinst,
         );
-        set_font(launch, body_font);
-        st.view3.push(status);
-        st.view3.push(progress);
-        st.view3.push(done);
-        st.view3.push(launch);
+        set_font(warn_over, button_font);
+        let warn_abort = make_control(
+            hwnd,
+            "BUTTON",
+            "Abort",
+            BS_OWNERDRAW as u32,
+            300,
+            240,
+            180,
+            48,
+            ID_WARN_ABORT,
+            hinst,
+        );
+        set_font(warn_abort, body_font);
+        for h in [warn_text, warn_over, warn_abort] {
+            st.view_w.push(h);
+        }
 
         show(&st.view2, false);
         // Conditional checkboxes hidden by config stay hidden in view 2.
         show(&st.view3, false);
+        show(&st.view_l, false);
+        show(&st.view_w, false);
         st
     }
 
     unsafe fn update_path_edit(hwnd: HWND, _st: &State) {
-        let cfg = config::installer_config();
+        let cfg = config::active().cfg.clone();
         let scope = if is_checked(GetDlgItem(hwnd, ID_RADIO_SYSTEM)) {
             Scope::System
         } else {
             Scope::User
         };
         let (local, pf) = base_dirs();
-        let dir = crimsoninstall::resolve_install_dir(scope, &cfg.program_name, &local, &pf, None);
+        let dir = crimsoninstall::resolve_install_dir(scope, cfg.dir_name(), &local, &pf, None);
         set_text(GetDlgItem(hwnd, ID_EDIT_PATH), &dir.to_string_lossy());
     }
 
     unsafe fn collect_options(hwnd: HWND) -> (InstallOptions, PathBuf) {
-        let cfg = config::installer_config();
+        let cfg = config::active().cfg.clone();
         let scope = if is_checked(GetDlgItem(hwnd, ID_RADIO_SYSTEM)) {
             Scope::System
         } else {
@@ -849,7 +1193,7 @@ mod gui {
         let path_text = get_text(GetDlgItem(hwnd, ID_EDIT_PATH));
         let (local, pf) = base_dirs();
         let default_dir =
-            crimsoninstall::resolve_install_dir(scope, &cfg.program_name, &local, &pf, None);
+            crimsoninstall::resolve_install_dir(scope, cfg.dir_name(), &local, &pf, None);
         let dir = PathBuf::from(path_text.clone());
         let custom = if dir != default_dir {
             Some(dir.clone())
@@ -869,6 +1213,101 @@ mod gui {
             },
             dir,
         )
+    }
+
+    /// Show only the result buttons relevant to `mode`:
+    /// 1 = success, 0 = failure, 2 = cancelled.
+    unsafe fn show_result(hwnd: HWND, mode: usize) {
+        let vis = |id: i32, v: bool| {
+            ShowWindow(GetDlgItem(hwnd, id), if v { SW_SHOW } else { SW_HIDE });
+        };
+        vis(ID_CANCEL, false);
+        vis(ID_LAUNCH, mode == 1);
+        vis(ID_OPEN_FOLDER, mode == 1);
+        vis(ID_COPY_LOG, mode != 1);
+        vis(ID_VIEW_LOG, true);
+        vis(ID_DONE, true);
+    }
+
+    /// Begin the background install (view 3) for the given options.
+    unsafe fn start_install(
+        hwnd: HWND,
+        st: &mut State,
+        opts: InstallOptions,
+        dir: PathBuf,
+        force: bool,
+    ) {
+        st.install_dir = dir.clone();
+        st.pending_opts = None;
+        st.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut slot) = st.progress_slot.lock() {
+            *slot = None;
+        }
+        show(&st.view2, false);
+        show(&st.view_w, false);
+        show(&st.view3, true);
+        ShowWindow(GetDlgItem(hwnd, ID_CANCEL), SW_SHOW);
+        ShowWindow(GetDlgItem(hwnd, ID_LAUNCH), SW_HIDE);
+        ShowWindow(GetDlgItem(hwnd, ID_OPEN_FOLDER), SW_HIDE);
+        ShowWindow(GetDlgItem(hwnd, ID_COPY_LOG), SW_HIDE);
+        ShowWindow(GetDlgItem(hwnd, ID_VIEW_LOG), SW_HIDE);
+        ShowWindow(GetDlgItem(hwnd, ID_DONE), SW_HIDE);
+        set_text(GetDlgItem(hwnd, ID_STATUS), "Installing...");
+        set_text(GetDlgItem(hwnd, ID_DETAIL), "");
+        let cancel = st.cancel.clone();
+        let slot = st.progress_slot.clone();
+        let log_path = st.log_path.clone();
+        let hwnd_val = hwnd as isize;
+        std::thread::spawn(move || {
+            let target = hwnd_val as HWND;
+            let cfg2 = config::active().cfg.clone();
+            let (local, pf) = base_dirs();
+            let mut log = InstallLog::new(Some(log_path));
+            let free_space = win::free_space(&dir);
+            let slot2 = slot.clone();
+            let mut progress = move |info: &crimsoninstall::install::ProgressInfo| {
+                let pct = info.percent();
+                if let Ok(mut s) = slot2.lock() {
+                    *s = Some(info.clone());
+                }
+                PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, pct as WPARAM, 0);
+            };
+            let ctx = crimsoninstall::install::InstallCtx {
+                dry_run: false,
+                force,
+                cancel: Some(&cancel),
+                progress: Some(&mut progress),
+                free_space,
+                ..Default::default()
+            };
+            let exe = self_exe();
+            let result = crimsoninstall::install::perform_install_full(
+                &cfg2,
+                &opts,
+                &config::active().payload,
+                &local,
+                &pf,
+                &exe,
+                ctx,
+                &mut log,
+            );
+            match result {
+                Ok(_) => {
+                    PostMessageW(target, WM_APP_PROGRESS, 100, 0);
+                    PostMessageW(target, WM_APP_DONE, 1, 0);
+                }
+                Err(e) => {
+                    log.line(&format!("install failed: {e}"));
+                    if e.to_string()
+                        .contains(crimsoninstall::install::ERR_CANCELLED)
+                    {
+                        PostMessageW(target, WM_APP_DONE, 2, 0);
+                    } else {
+                        PostMessageW(target, WM_APP_DONE, 0, 0);
+                    }
+                }
+            }
+        });
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -948,7 +1387,7 @@ mod gui {
                 SetTextColor(dis.hDC, WHITE);
                 let mut rc = dis.rcItem;
                 match id {
-                    ID_CONTINUE | ID_INSTALL | ID_DONE => {
+                    ID_CONTINUE | ID_INSTALL | ID_DONE | ID_WARN_OVERWRITE => {
                         FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
                         DrawTextW(
                             dis.hDC,
@@ -1037,7 +1476,7 @@ mod gui {
                     ID_CONTINUE => {
                         show(&st.view1, false);
                         show(&st.view2, true);
-                        let cfg = config::installer_config();
+                        let cfg = config::active().cfg.clone();
                         if !cfg.show_autostart {
                             ShowWindow(GetDlgItem(hwnd, ID_CHK_AUTOSTART), SW_HIDE);
                         }
@@ -1050,10 +1489,10 @@ mod gui {
                         0
                     }
                     ID_LICENSE => {
-                        let cfg = config::installer_config();
+                        let cfg = config::active().cfg.clone();
                         let path =
                             std::env::temp_dir().join(format!("{}-license.txt", cfg.program_name));
-                        let _ = std::fs::write(&path, config::LICENSE_TEXT);
+                        let _ = std::fs::write(&path, &config::active().license);
                         win::open_with_default_app(&path);
                         0
                     }
@@ -1083,8 +1522,47 @@ mod gui {
                         }
                         0
                     }
+                    ID_READ_HERE => {
+                        show(&st.view1, false);
+                        show(&st.view_l, true);
+                        0
+                    }
+                    ID_LIC_BACK => {
+                        show(&st.view_l, false);
+                        show(&st.view1, true);
+                        if config::active().cfg.built_by.is_empty() {
+                            ShowWindow(GetDlgItem(hwnd, ID_HEADER), SW_HIDE);
+                        }
+                        0
+                    }
                     ID_INSTALL => {
                         let (opts, dir) = collect_options(hwnd);
+                        let cfg = config::active().cfg.clone();
+                        // Minimum Windows build gate.
+                        if cfg.min_windows_build > 0 {
+                            let build = win::windows_build();
+                            if build > 0 && build < cfg.min_windows_build {
+                                show(&st.view2, false);
+                                show(&st.view3, true);
+                                set_text(
+                                    GetDlgItem(hwnd, ID_STATUS),
+                                    if cfg.failure_message.is_empty() {
+                                        "Installation failed."
+                                    } else {
+                                        &cfg.failure_message
+                                    },
+                                );
+                                set_text(
+                                    GetDlgItem(hwnd, ID_DETAIL),
+                                    &format!(
+                                        "This program needs Windows build {} or newer (this machine: {}).",
+                                        cfg.min_windows_build, build
+                                    ),
+                                );
+                                show_result(hwnd, 0);
+                                return 0;
+                            }
+                        }
                         // Elevation: system scope relaunches elevated and exits.
                         if opts.scope.needs_elevation() && !win::is_elevated() {
                             let params = cli::options_to_param_string(&opts);
@@ -1102,43 +1580,71 @@ mod gui {
                             }
                             return 0;
                         }
-                        st.install_dir = dir;
-                        show(&st.view2, false);
-                        show(&st.view3, true);
-                        ShowWindow(GetDlgItem(hwnd, ID_LAUNCH), SW_HIDE);
-                        set_text(GetDlgItem(hwnd, ID_STATUS), "Installing...");
-                        let hwnd_val = hwnd as isize;
-                        std::thread::spawn(move || {
-                            let target = hwnd_val as HWND;
-                            let cfg2 = config::installer_config();
-                            let (local, pf) = base_dirs();
-                            let log_path = std::env::temp_dir()
-                                .join(format!("{}-install.log", cfg2.program_name));
-                            let mut log = InstallLog::new(Some(log_path));
-                            PostMessageW(target, WM_APP_PROGRESS, 15, 0);
-                            let exe = self_exe();
-                            let result = perform_install(
-                                &cfg2,
-                                &opts,
-                                config::PAYLOAD_BLOB,
-                                &local,
-                                &pf,
-                                &exe,
-                                false,
-                                &mut log,
+                        // Collision: a foreign non-empty folder needs an
+                        // explicit Overwrite decision first.
+                        if crimsoninstall::classify_target(&dir)
+                            == crimsoninstall::TargetState::Foreign
+                        {
+                            st.pending_opts = Some(opts);
+                            st.install_dir = dir.clone();
+                            set_text(
+                                GetDlgItem(hwnd, ID_WARN_TEXT),
+                                &format!(
+                                    "The folder\r\n{}\r\nalready exists and was not created by this installer.\r\n\r\nOverwrite its contents with {}? Files from a previous install of ours are replaced; unrelated files may be overwritten if names collide.",
+                                    dir.display(),
+                                    cfg.program_name
+                                ),
                             );
-                            PostMessageW(target, WM_APP_PROGRESS, 85, 0);
-                            match result {
-                                Ok(report) => {
-                                    let _ = report;
-                                    PostMessageW(target, WM_APP_PROGRESS, 100, 0);
-                                    PostMessageW(target, WM_APP_DONE, 1, 0);
-                                }
-                                Err(_) => {
-                                    PostMessageW(target, WM_APP_DONE, 0, 0);
-                                }
-                            }
-                        });
+                            show(&st.view2, false);
+                            show(&st.view_w, true);
+                            return 0;
+                        }
+                        start_install(hwnd, st, opts, dir, false);
+                        0
+                    }
+                    ID_WARN_OVERWRITE => {
+                        if let Some(opts) = st.pending_opts.take() {
+                            let dir = st.install_dir.clone();
+                            start_install(hwnd, st, opts, dir, true);
+                        }
+                        0
+                    }
+                    ID_WARN_ABORT => {
+                        st.pending_opts = None;
+                        show(&st.view_w, false);
+                        show(&st.view2, true);
+                        let cfg = config::active().cfg.clone();
+                        if !cfg.show_autostart {
+                            ShowWindow(GetDlgItem(hwnd, ID_CHK_AUTOSTART), SW_HIDE);
+                        }
+                        if !cfg.show_tray {
+                            ShowWindow(GetDlgItem(hwnd, ID_CHK_TRAY), SW_HIDE);
+                        }
+                        if !cfg.show_minimized {
+                            ShowWindow(GetDlgItem(hwnd, ID_CHK_MINIMIZED), SW_HIDE);
+                        }
+                        0
+                    }
+                    ID_CANCEL => {
+                        st.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        set_text(GetDlgItem(hwnd, ID_DETAIL), "Cancelling...");
+                        0
+                    }
+                    ID_OPEN_FOLDER => {
+                        let dir = st.install_dir.clone();
+                        win::shell_execute("open", &dir, "");
+                        0
+                    }
+                    ID_VIEW_LOG => {
+                        let p = st.log_path.clone();
+                        win::open_with_default_app(&p);
+                        0
+                    }
+                    ID_COPY_LOG => {
+                        let p = st.log_path.to_string_lossy().to_string();
+                        if win::set_clipboard_text(&p) {
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), "Log path copied.");
+                        }
                         0
                     }
                     ID_DONE => {
@@ -1146,7 +1652,7 @@ mod gui {
                         0
                     }
                     ID_LAUNCH => {
-                        let cfg = config::installer_config();
+                        let cfg = config::active().cfg.clone();
                         let target = st.install_dir.join(&cfg.exe_name);
                         win::shell_execute("open", &target, "");
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1158,19 +1664,56 @@ mod gui {
             WM_APP_PROGRESS => {
                 let bar = GetDlgItem(hwnd, ID_PROGRESS);
                 SendMessageW(bar, PBM_SETPOS, wparam, 0);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    if let Ok(slot) = st.progress_slot.lock() {
+                        if let Some(info) = &*slot {
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), &info.describe());
+                        }
+                    }
+                }
                 0
             }
             WM_APP_DONE => {
-                let ok = wparam == 1;
-                if ok {
-                    set_text(GetDlgItem(hwnd, ID_STATUS), "Installation complete.");
-                    ShowWindow(GetDlgItem(hwnd, ID_LAUNCH), SW_SHOW);
-                } else {
-                    set_text(
-                        GetDlgItem(hwnd, ID_STATUS),
-                        "Installation failed - see install.log in the temp folder.",
-                    );
+                let cfg = config::active().cfg.clone();
+                let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
+                match wparam {
+                    1 => {
+                        let msg = if cfg.success_message.is_empty() {
+                            "Installation complete.".to_string()
+                        } else {
+                            cfg.success_message.clone()
+                        };
+                        set_text(GetDlgItem(hwnd, ID_STATUS), &msg);
+                        set_text(
+                            GetDlgItem(hwnd, ID_DETAIL),
+                            &format!("Installed to {}", st.install_dir.display()),
+                        );
+                    }
+                    2 => {
+                        set_text(GetDlgItem(hwnd, ID_STATUS), "Installation cancelled.");
+                        let msg = if cfg.failure_message.is_empty() {
+                            "Files written by this run were removed.".to_string()
+                        } else {
+                            cfg.failure_message.clone()
+                        };
+                        set_text(GetDlgItem(hwnd, ID_DETAIL), &msg);
+                    }
+                    _ => {
+                        let msg = if cfg.failure_message.is_empty() {
+                            "Installation failed.".to_string()
+                        } else {
+                            cfg.failure_message.clone()
+                        };
+                        set_text(GetDlgItem(hwnd, ID_STATUS), &msg);
+                        set_text(
+                            GetDlgItem(hwnd, ID_DETAIL),
+                            "See the session log for details.",
+                        );
+                    }
                 }
+                show_result(hwnd, wparam);
                 0
             }
             WM_DESTROY => {

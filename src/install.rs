@@ -1,10 +1,14 @@
 //! Install operations. Every install/uninstall capability lives here as a
 //! testable operation first; the GUI and the CLI are thin surfaces over it.
 
-use crate::{install_json, resolve_install_dir, unpack_archive, InstallerConfig, Scope};
+use crate::{
+    build_install_plan, build_uninstall_plan, classify_target, install_json, space_ok,
+    unpack_archive, InstallPlan, InstallerConfig, Scope, TargetState, UninstallPlan,
+};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOptions {
@@ -31,12 +35,74 @@ impl Default for InstallOptions {
     }
 }
 
+impl InstallOptions {
+    /// Options seeded from a config's `default_*` keys (GUI + CLI base).
+    pub fn from_config(cfg: &InstallerConfig) -> Self {
+        Self {
+            scope: cfg.default_scope,
+            custom_dir: None,
+            desktop_shortcut: cfg.default_desktop,
+            start_menu_shortcut: cfg.default_start_menu,
+            autostart: cfg.default_autostart,
+            run_in_tray: cfg.default_tray,
+            start_minimized: cfg.default_minimized,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallReport {
     pub install_dir: PathBuf,
     pub files_written: Vec<PathBuf>,
     pub dry_run: bool,
+    pub plan: Option<InstallPlan>,
 }
+
+/// Progress snapshot passed to the reporting callback during extraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressInfo {
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+impl ProgressInfo {
+    pub fn percent(&self) -> u32 {
+        if self.bytes_total == 0 {
+            return 100;
+        }
+        ((self.bytes_done.saturating_mul(100)) / self.bytes_total) as u32
+    }
+    pub fn describe(&self) -> String {
+        format!(
+            "Extracting {} - {} of {} files ({}%)",
+            self.current_file,
+            self.files_done,
+            self.files_total,
+            self.percent()
+        )
+    }
+}
+
+/// Execution context for the full install operation.
+#[derive(Default)]
+pub struct InstallCtx<'a> {
+    pub dry_run: bool,
+    /// Allow installing over a foreign (not-ours) non-empty directory.
+    pub force: bool,
+    /// Cancellation flag, checked between files.
+    pub cancel: Option<&'a AtomicBool>,
+    /// Progress callback (file name, counts, bytes).
+    pub progress: Option<&'a mut (dyn FnMut(&ProgressInfo) + Send)>,
+    /// Test hook invoked after each file is written (1-based count).
+    pub after_file: Option<&'a (dyn Fn(usize) + Sync)>,
+    /// Free space at the target, when the platform layer measured it.
+    pub free_space: Option<u64>,
+}
+
+pub const ERR_CANCELLED: &str = "installation cancelled";
 
 fn guard_target(path: &Path, root: &Path) -> io::Result<PathBuf> {
     let joined = root.join(path);
@@ -51,12 +117,43 @@ fn guard_target(path: &Path, root: &Path) -> io::Result<PathBuf> {
     Ok(joined)
 }
 
-/// Extract the embedded payload archive into `target`.
+/// Extract the payload archive into `target` (plain form, kept for
+/// callers that need neither progress nor cancellation).
 pub fn extract_payload(blob: &[u8], target: &Path, dry_run: bool) -> io::Result<Vec<PathBuf>> {
+    extract_payload_ctx(blob, target, dry_run, None, &mut |_| {}, &|_| {})
+}
+
+/// Extract with progress reporting + cancellation. On cancellation the
+/// files written by THIS call are removed again and an error with the
+/// message `ERR_CANCELLED` is returned; nothing else is touched.
+pub fn extract_payload_ctx(
+    blob: &[u8],
+    target: &Path,
+    dry_run: bool,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&ProgressInfo),
+    after_file: &dyn Fn(usize),
+) -> io::Result<Vec<PathBuf>> {
     let entries = unpack_archive(blob)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let mut written = Vec::new();
-    for (rel, data) in &entries {
+    let real: Vec<&(String, Vec<u8>)> = entries
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with(".crimson/"))
+        .collect();
+    let files_total = real.len();
+    let bytes_total: u64 = real.iter().map(|(_, d)| d.len() as u64).sum();
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut bytes_done: u64 = 0;
+    for (idx, (rel, data)) in real.iter().enumerate() {
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::SeqCst) {
+                // Roll back this run's files; leave pre-existing files.
+                for f in &written {
+                    let _ = fs::remove_file(f);
+                }
+                return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
+            }
+        }
         let rel_path = Path::new(rel);
         let dest = guard_target(rel_path, target)?;
         if !dry_run {
@@ -65,14 +162,22 @@ pub fn extract_payload(blob: &[u8], target: &Path, dry_run: bool) -> io::Result<
             }
             fs::write(&dest, data)?;
         }
+        bytes_done += data.len() as u64;
         written.push(dest);
+        progress(&ProgressInfo {
+            current_file: rel.clone(),
+            files_done: idx + 1,
+            files_total,
+            bytes_done,
+            bytes_total,
+        });
+        after_file(idx + 1);
     }
     Ok(written)
 }
 
-/// Simple line logger: timestamps are the caller's concern; lines carry no
-/// secrets (this installer handles none) and payload contents are never
-/// logged, only names and lengths.
+/// Simple line logger: lines carry no secrets (this installer handles
+/// none) and payload contents are never logged, only names and lengths.
 pub struct InstallLog {
     path: Option<PathBuf>,
     lines: Vec<String>,
@@ -84,6 +189,12 @@ impl InstallLog {
             path,
             lines: Vec::new(),
         }
+    }
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.path = path;
     }
     pub fn line(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
@@ -99,10 +210,99 @@ impl InstallLog {
     }
 }
 
-/// Full install operation (filesystem parts). Registry / shortcut / COM
+/// Full install operation with context (collision + disk-space checks,
+/// cancellation, progress). `perform_install` is the plain wrapper.
+#[allow(clippy::too_many_arguments)]
+pub fn perform_install_full(
+    cfg: &InstallerConfig,
+    opts: &InstallOptions,
+    payload_blob: &[u8],
+    local_app_data: &Path,
+    program_files: &Path,
+    self_exe: &Path,
+    mut ctx: InstallCtx<'_>,
+    log: &mut InstallLog,
+) -> io::Result<InstallReport> {
+    let plan = build_install_plan(cfg, opts, payload_blob, local_app_data, program_files)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let dir = plan.install_dir.clone();
+    log.line(&format!("install dir: {}", dir.display()));
+
+    if !ctx.dry_run {
+        // Collision handling: a foreign non-empty target needs an
+        // explicit overwrite decision (GUI confirm / CLI --force).
+        match classify_target(&dir) {
+            TargetState::Foreign if !ctx.force => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "target folder {} already exists and was not created by this installer; refusing to overwrite without confirmation (--force)",
+                        dir.display()
+                    ),
+                ));
+            }
+            TargetState::Ours => log.line("existing install found; upgrading in place"),
+            _ => {}
+        }
+        // Disk-space check (platform layer measures free space).
+        if let Some(free) = ctx.free_space {
+            if !space_ok(plan.total_bytes, free) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    format!(
+                        "not enough disk space: {} bytes needed, {} free",
+                        crate::required_space(plan.total_bytes),
+                        free
+                    ),
+                ));
+            }
+        }
+        fs::create_dir_all(&dir)?;
+    }
+
+    let mut noop_progress = |_: &ProgressInfo| {};
+    let progress: &mut (dyn FnMut(&ProgressInfo) + Send) = match ctx.progress.as_deref_mut() {
+        Some(p) => p,
+        None => &mut noop_progress,
+    };
+    let noop_after = |_: usize| {};
+    let after_file: &(dyn Fn(usize) + Sync) = ctx.after_file.unwrap_or(&noop_after);
+    let files = extract_payload_ctx(
+        payload_blob,
+        &dir,
+        ctx.dry_run,
+        ctx.cancel,
+        progress,
+        after_file,
+    )?;
+    for f in &files {
+        log.line(&format!("wrote {}", f.display()));
+    }
+    if !ctx.dry_run {
+        // install.json records files + scope + tray/minimized choices.
+        let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
+        fs::write(
+            dir.join("install.json"),
+            install_json(cfg, opts, &dir, &rel_files),
+        )?;
+        // The uninstaller is this same binary, copied in as Uninstall.exe.
+        let uninst = dir.join("Uninstall.exe");
+        if self_exe != uninst && self_exe.exists() {
+            let _ = fs::copy(self_exe, &uninst);
+        }
+        platform::after_files(cfg, opts, &dir, &plan);
+    }
+    log.line("install complete");
+    Ok(InstallReport {
+        install_dir: dir,
+        files_written: files,
+        dry_run: ctx.dry_run,
+        plan: Some(plan),
+    })
+}
+
+/// Plain install operation (filesystem parts). Registry / shortcut / COM
 /// steps are in the `platform` module and are no-ops off Windows.
-/// The parameter list is the operation's explicit context (config, options,
-/// payload, base dirs, self path) — grouped structs would only hide it.
 #[allow(clippy::too_many_arguments)]
 pub fn perform_install(
     cfg: &InstallerConfig,
@@ -114,47 +314,36 @@ pub fn perform_install(
     dry_run: bool,
     log: &mut InstallLog,
 ) -> io::Result<InstallReport> {
-    let dir = resolve_install_dir(
-        opts.scope,
-        &cfg.program_name,
+    perform_install_full(
+        cfg,
+        opts,
+        payload_blob,
         local_app_data,
         program_files,
-        opts.custom_dir.as_deref(),
-    );
-    log.line(&format!("install dir: {}", dir.display()));
-    if !dry_run {
-        fs::create_dir_all(&dir)?;
-    }
-    let files = extract_payload(payload_blob, &dir, dry_run)?;
-    for f in &files {
-        log.line(&format!(
-            "wrote {} ({} bytes)",
-            f.display(),
-            fs::metadata(f).map(|m| m.len()).unwrap_or(0)
-        ));
-    }
-    if !dry_run {
-        // install.json records scope + tray/minimized/autostart choices.
-        fs::write(dir.join("install.json"), install_json(cfg, opts, &dir))?;
-        // The uninstaller is this same binary, copied in as Uninstall.exe.
-        let uninst = dir.join("Uninstall.exe");
-        if self_exe != uninst && self_exe.exists() {
-            let _ = fs::copy(self_exe, &uninst);
-        }
-        platform::after_files(cfg, opts, &dir);
-    }
-    log.line("install complete");
-    Ok(InstallReport {
-        install_dir: dir,
-        files_written: files,
-        dry_run,
-    })
+        self_exe,
+        InstallCtx {
+            dry_run,
+            force: true, // plain wrapper keeps pre-0.3 behaviour for tests/callers
+            ..InstallCtx::default()
+        },
+        log,
+    )
 }
 
-/// Uninstall operation: shortcuts, Run entry and Apps & Features entry are
-/// removed by `platform`; files are removed here. When running as the
-/// copied `Uninstall.exe` inside the target dir, the caller schedules its
-/// own deletion (Windows cannot delete a running exe synchronously).
+/// The uninstall plan for a target (from install.json when present).
+pub fn uninstall_plan(
+    cfg: &InstallerConfig,
+    scope: Scope,
+    local_app_data: &Path,
+    program_files: &Path,
+    custom_dir: Option<&Path>,
+) -> UninstallPlan {
+    build_uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir)
+}
+
+/// Uninstall operation: shortcuts, Run entry and Apps & Features entry
+/// are removed by `platform` (driven by the uninstall plan, so extra
+/// shortcuts go too); files are removed here.
 pub fn perform_uninstall(
     cfg: &InstallerConfig,
     scope: Scope,
@@ -164,19 +353,14 @@ pub fn perform_uninstall(
     dry_run: bool,
     log: &mut InstallLog,
 ) -> io::Result<PathBuf> {
-    let dir = resolve_install_dir(
-        scope,
-        &cfg.program_name,
-        local_app_data,
-        program_files,
-        custom_dir,
-    );
+    let plan = uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir);
+    let dir = plan.install_dir.clone();
     log.line(&format!("uninstall dir: {}", dir.display()));
     if !dry_run {
-        platform::before_file_removal(cfg, scope, &dir);
+        platform::before_file_removal(cfg, scope, &dir, &plan);
         if dir.exists() {
-            // Remove everything except a running Uninstall.exe copy, which
-            // the platform layer schedules for deletion on exit.
+            // Remove everything except a running Uninstall.exe copy,
+            // which the platform layer schedules for deletion on exit.
             if let Ok(rd) = fs::read_dir(&dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
@@ -198,51 +382,77 @@ pub fn perform_uninstall(
 pub mod platform {
     use super::*;
     use crate::win;
+    use crate::{RegistryWrite, ShortcutLocation};
 
-    pub fn after_files(cfg: &InstallerConfig, opts: &InstallOptions, dir: &Path) {
-        let target_exe = dir.join(&cfg.exe_name);
-        if opts.desktop_shortcut {
-            if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
-                let _ = win::create_shortcut(
-                    &desk.join(format!("{}.lnk", cfg.program_name)),
-                    &target_exe,
-                    dir,
-                    &cfg.tagline,
-                );
+    /// Apply the plan: shortcuts (incl. extras), Run entry, registry.
+    pub fn after_files(
+        cfg: &InstallerConfig,
+        _opts: &InstallOptions,
+        dir: &Path,
+        plan: &InstallPlan,
+    ) {
+        for spec in &plan.shortcuts {
+            let target = dir.join(&spec.target_rel);
+            match spec.location {
+                ShortcutLocation::Desktop => {
+                    if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
+                        let _ = win::create_shortcut(
+                            &desk.join(format!("{}.lnk", spec.name)),
+                            &target,
+                            dir,
+                            &spec.description,
+                        );
+                    }
+                }
+                ShortcutLocation::StartMenu => {
+                    let base = if plan.registry_root == "HKLM" {
+                        win::known_folder_path(win::FOLDERID_COMMON_PROGRAMS)
+                    } else {
+                        win::known_folder_path(win::FOLDERID_PROGRAMS)
+                    };
+                    if let Some(programs) = base {
+                        let folder = programs.join(&cfg.program_name);
+                        let _ = fs::create_dir_all(&folder);
+                        let _ = win::create_shortcut(
+                            &folder.join(format!("{}.lnk", spec.name)),
+                            &target,
+                            dir,
+                            &spec.description,
+                        );
+                    }
+                }
             }
         }
-        if opts.start_menu_shortcut {
-            let base = if opts.scope == Scope::System {
-                win::known_folder_path(win::FOLDERID_COMMON_PROGRAMS)
-            } else {
-                win::known_folder_path(win::FOLDERID_PROGRAMS)
-            };
-            if let Some(programs) = base {
-                let folder = programs.join(&cfg.program_name);
-                let _ = fs::create_dir_all(&folder);
-                let _ = win::create_shortcut(
-                    &folder.join(format!("{}.lnk", cfg.program_name)),
-                    &target_exe,
-                    dir,
-                    &cfg.tagline,
-                );
-                let _ = win::create_shortcut(
-                    &folder.join(format!("Uninstall {}.lnk", cfg.program_name)),
-                    &dir.join("Uninstall.exe"),
-                    dir,
-                    "Uninstall",
-                );
-            }
+        if let Some((name, cmd)) = &plan.run_entry {
+            let _ = win::set_run_value_raw(name, cmd);
         }
-        if opts.autostart {
-            let _ = win::set_run_value(&cfg.program_name, &target_exe, opts.start_minimized);
+        for w in &plan.registry {
+            apply_registry(w);
         }
-        let _ = win::register_uninstall(cfg, opts.scope, dir);
     }
 
-    pub fn before_file_removal(cfg: &InstallerConfig, scope: Scope, dir: &Path) {
+    fn apply_registry(w: &RegistryWrite) {
+        match &w.value {
+            crate::RegValue::Sz(v) => {
+                let _ = win::set_registry_sz(w.root, &w.key, &w.name, v);
+            }
+            crate::RegValue::Dword(d) => {
+                let _ = win::set_registry_dword(w.root, &w.key, &w.name, *d);
+            }
+        }
+    }
+
+    pub fn before_file_removal(
+        cfg: &InstallerConfig,
+        scope: Scope,
+        dir: &Path,
+        plan: &UninstallPlan,
+    ) {
+        // Desktop links: every recorded shortcut name.
         if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
-            let _ = fs::remove_file(desk.join(format!("{}.lnk", cfg.program_name)));
+            for name in &plan.shortcut_names {
+                let _ = fs::remove_file(desk.join(format!("{name}.lnk")));
+            }
         }
         let base = if scope == Scope::System {
             win::known_folder_path(win::FOLDERID_COMMON_PROGRAMS)
@@ -252,7 +462,6 @@ pub mod platform {
         if let Some(programs) = base {
             let _ = fs::remove_dir_all(programs.join(&cfg.program_name));
         }
-        let _ = dir; // dir kept for symmetry / future per-dir cleanup
         let _ = win::delete_run_value(&cfg.program_name);
         let _ = win::unregister_uninstall(cfg, scope);
         win::schedule_self_delete(&dir.join("Uninstall.exe"));
@@ -262,6 +471,18 @@ pub mod platform {
 #[cfg(not(windows))]
 pub mod platform {
     use super::*;
-    pub fn after_files(_cfg: &InstallerConfig, _opts: &InstallOptions, _dir: &Path) {}
-    pub fn before_file_removal(_cfg: &InstallerConfig, _scope: Scope, _dir: &Path) {}
+    pub fn after_files(
+        _cfg: &InstallerConfig,
+        _opts: &InstallOptions,
+        _dir: &Path,
+        _plan: &InstallPlan,
+    ) {
+    }
+    pub fn before_file_removal(
+        _cfg: &InstallerConfig,
+        _scope: Scope,
+        _dir: &Path,
+        _plan: &UninstallPlan,
+    ) {
+    }
 }
