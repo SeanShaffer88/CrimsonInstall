@@ -43,8 +43,7 @@
   (payload × 1.1); progress detail ("Extracting <file> — N of M" +
   percentage) in GUI and `--verbose` CLI; post-install buttons (Launch
   now / Open install folder / View log; failure view adds Copy log
-  path); in-window license reader (Read here / Back) alongside the
-  editor link; richer `installer.toml` (`built_by`, `window_title`,
+  path); in-window license reader (Read License / Back); richer `installer.toml` (`built_by`, `window_title`,
   `icon_file`, `install_dir_name`, `default_*` checkbox states,
   `min_windows_build`, `success_message` / `failure_message`,
   `compression`, `[[extra_shortcut]]` blocks); PE VERSIONINFO generated
@@ -71,12 +70,13 @@
 
 - Single-window installer, three views in one window (Welcome & License →
   Installation & Configuration → Progress/Completion), no wizard sidebar.
-- Charcoal `#1A1A1E` + crimson `#DC2645` theme, DWM dark title bar,
+- Charcoal `#1A1A1E` + crimson `#AC1E36` theme, DWM dark title bar,
   Per-Monitor DPI v2 manifest.
 - "Built by Sean Shaffer" header; program name/version/tagline populated
   from `installer.toml`.
-- License as a link that opens the plain-text license in the user's default
-  text editor (written to `%TEMP%` first) — never an embedded scroll box.
+- License read inside the window: the welcome view's **Read License**
+  button swaps to a read-only license view with a Back button. (The
+  original brief's editor link was removed in v0.7.1.)
 - Per-user install (`%LocalAppData%\Programs\<Prog>`, no UAC) and
   system-wide install (`%ProgramFiles%\<Prog>`, UAC via elevated relaunch
   with serialized options).

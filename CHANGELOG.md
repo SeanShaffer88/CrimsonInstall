@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.7.0] - 2026-12-02
+## [Unreleased]
 
 - **Built-in verify (`--verify`, new `src/verify.rs`):** the
   `scripts/field-verify.ps1` post-condition checklist is now a
@@ -108,6 +108,43 @@
   The README was then rewritten in plain English at SEAN's direction:
   shorter sentences, no bloat, no unnecessary commentary; the facts
   and the honesty stayed.
+
+## [0.7.1] - 2026-12-02
+
+Three field bugs fixed (all found by running the ChatJimmy Tray
+v0.2.2 installer, which v0.6.0 packed), plus welcome-screen changes
+SEAN directed. The fixes are ported onto the v0.7.0 work above.
+
+- **Checkboxes and scope radios now work.** They were created with
+  owner-draw and auto-check styles together, and the two style values
+  overlap: the result was a plain push button, which keeps no checked
+  state. The installer never showed a check mark, and — worse — it
+  read every option as off at install time, so choices like Desktop
+  shortcut and the install scope were silently ignored. The
+  "Associate file types" switch added in the v0.7.0 work had the
+  same bug. The checked state now lives in the program, clicks
+  update it, and the marks are drawn bold: a solid crimson dot in
+  the chosen radio, a white check on crimson in a checked box.
+- **Packed installers show the project icon again.** Stamping rebuilt
+  the PE resource directory in the wrong order (icon type ended up
+  last instead of first). Windows searches that directory in order
+  and missed the icon, so packed installers showed the generic
+  Windows icon in the title bar and taskbar even though the icon
+  bytes were correct. Directories are now written in the required
+  order — named entries first, then ID entries ascending — with a
+  test that reads the raw bytes back and checks every directory. The
+  window also sets its big and small icons explicitly.
+- **Welcome screen layout.** The tagline no longer shares one line
+  with the version, where long taglines were cut off at the window
+  edge. The tagline now sits under the program name in smaller text
+  and can wrap to two lines; the version is on its own line under
+  the tagline.
+- **"View License Agreement" link removed; "Read here" renamed.**
+  The welcome screen's license link is gone, and the button that
+  opens the license inside the window is now called **Read License**
+  (and is wider, so the words fit).
+- **Darker crimson.** The accent colour is now `#AC1E36` (was
+  `#DC2645`, which read as pink).
 
 ## [0.6.0] - 2026-12-01
 
