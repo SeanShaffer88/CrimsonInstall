@@ -19,9 +19,27 @@ jobs:
       - name: Stage dist (scripts/build-release.ps1)
         shell: pwsh
         run: scripts/build-release.ps1
+      - name: Extract release notes (this version's CHANGELOG section only)
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".Substring(1)
+          $capture = $false
+          $notes = New-Object System.Collections.Generic.List[string]
+          foreach ($line in Get-Content CHANGELOG.md) {
+            if ($line -match "^## \[") {
+              if ($capture) { break }
+              if ($line -match "^## \[$([regex]::Escape($version))\]") { $capture = $true }
+              continue
+            }
+            if ($capture) { $notes.Add($line) }
+          }
+          if (-not $capture -or $notes.Count -eq 0) { throw "No CHANGELOG section found for version $version" }
+          ($notes -join "`n").Trim() | Set-Content -Path release-notes.md -NoNewline
       - name: Create GitHub release with staged assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
+          name: CrimsonInstall ${{ github.ref_name }}
+          body_path: release-notes.md
           files: |
             dist/CrimsonInstall-*-x64-Setup.exe
             dist/CrimsonInstall-*-x64-Portable.zip
