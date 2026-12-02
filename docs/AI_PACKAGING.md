@@ -250,6 +250,12 @@ pack — do not ship it.
   place.
 - Output is **unsigned** (SEAN's standing rule: no signing unless
   required). Windows SmartScreen will warn on first run.
+- **No integrity guarantee beyond the bundle CRC.** The CRC-32 on a
+  packed bundle catches accidents, not tampering: it is not
+  cryptographic, so anyone who can substitute a packed exe can also
+  recompute the CRC and swap the payload. Distribute packed
+  installers over a channel you trust, or verify the release's
+  `SHA256SUMS.txt` out-of-band before running one.
 - The packed exe's Windows GUI/install behaviour is field-verified
   (packed installs were run on a real Windows PC); pack / inspect /
   strip themselves are verified on the build host.
