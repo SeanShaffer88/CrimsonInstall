@@ -419,6 +419,7 @@ mod gui {
     const ID_OPEN_FOLDER: i32 = 306;
     const ID_VIEW_LOG: i32 = 307;
     const ID_COPY_LOG: i32 = 308;
+    const ID_ASSOC: i32 = 211;
     const ID_WARN_TEXT: i32 = 500;
     const ID_WARN_OVERWRITE: i32 = 501;
     const ID_WARN_ABORT: i32 = 502;
@@ -945,6 +946,36 @@ mod gui {
             ID_CHK_MINIMIZED,
             hinst,
         );
+        // File associations are config-declared (no checkbox): a short
+        // static line lists the extensions this install will register.
+        let assoc_text = if cfg.file_associations.is_empty() {
+            String::new()
+        } else {
+            let exts: Vec<&str> = cfg
+                .file_associations
+                .iter()
+                .map(|a| a.extension.as_str())
+                .collect();
+            format!("Will associate: {}", exts.join(", "))
+        };
+        let assoc_line = make_control(
+            hwnd,
+            "STATIC",
+            &assoc_text,
+            0,
+            40,
+            316,
+            460,
+            22,
+            ID_ASSOC,
+            hinst,
+        );
+        set_font(assoc_line, body_font);
+        if assoc_text.is_empty() {
+            ShowWindow(assoc_line, SW_HIDE);
+        } else {
+            st.view2.push(assoc_line);
+        }
         let back = make_control(
             hwnd,
             "BUTTON",

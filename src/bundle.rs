@@ -149,7 +149,7 @@ fn toml_string(s: &str) -> String {
 
 /// Serialize a config back to `installer.toml` text. The hand-written
 /// parser reads this format; the round-trip is tested (all fields,
-/// including `[[extra_shortcut]]` blocks).
+/// including `[[extra_shortcut]]` and `[[file_association]]` blocks).
 pub fn serialize_config(cfg: &InstallerConfig) -> String {
     let mut s = format!(
         "# Serialized by `crimsoninstall pack` — final merged configuration.\nprogram_name = {}\nversion = {}\ntagline = {}\nexe_name = {}\npublisher = {}\nlicense_file = {}\ndefault_scope = {}\nshow_autostart = {}\nshow_tray = {}\nshow_minimized = {}\nbuilt_by = {}\nwindow_title = {}\nicon_file = {}\ninstall_dir_name = {}\ndefault_desktop = {}\ndefault_start_menu = {}\ndefault_autostart = {}\ndefault_tray = {}\ndefault_minimized = {}\nmin_windows_build = {}\nsuccess_message = {}\nfailure_message = {}\ncompression = {}\n",
@@ -184,6 +184,17 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
             toml_string(&e.name),
             e.desktop,
             e.start_menu,
+        ));
+    }
+    for a in &cfg.file_associations {
+        s.push_str(&format!(
+            "[[file_association]]\nextension = {}\nprog_id = {}\ndescription = {}\ntarget = {}\nicon = {}\ncommand_args = {}\n",
+            toml_string(&a.extension),
+            toml_string(&a.prog_id),
+            toml_string(&a.description),
+            toml_string(&a.target),
+            toml_string(&a.icon),
+            toml_string(&a.command_args),
         ));
     }
     s
@@ -260,6 +271,10 @@ pub fn build_packed(
     if has_bundle(stub) {
         return Err("stub already carries a bundle; strip it first".to_string());
     }
+    // Association targets must name payload files (pack-time check,
+    // mirroring the install-plan check).
+    let names: Vec<String> = payload_entries.iter().map(|(p, _)| p.clone()).collect();
+    crate::validate_association_targets(cfg, &names)?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(payload_entries.len() + 2);
     entries.push((CONFIG_ENTRY.to_string(), serialize_config(cfg).into_bytes()));
     entries.push((LICENSE_ENTRY.to_string(), license.as_bytes().to_vec()));

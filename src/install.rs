@@ -2,8 +2,10 @@
 //! testable operation first; the GUI and the CLI are thin surfaces over it.
 
 use crate::{
-    build_install_plan, build_uninstall_plan, classify_target, install_json, space_ok,
-    unpack_archive, InstallPlan, InstallerConfig, Scope, TargetState, UninstallPlan,
+    build_install_plan, build_uninstall_plan, capture_association_records, classify_target,
+    install_json, parse_install_json, remove_associations, space_ok, synth_association_records,
+    unpack_archive, AssociationRecord, InstallPlan, InstallerConfig, RegistryStore, Scope,
+    TargetState, UninstallPlan,
 };
 use std::fs;
 use std::io;
@@ -100,6 +102,10 @@ pub struct InstallCtx<'a> {
     pub after_file: Option<&'a (dyn Fn(usize) + Sync)>,
     /// Free space at the target, when the platform layer measured it.
     pub free_space: Option<u64>,
+    /// Registry access for association capture + plan registry writes.
+    /// `None` = the platform default (the real registry on Windows,
+    /// no registry on other hosts).
+    pub registry: Option<&'a mut dyn RegistryStore>,
 }
 
 pub const ERR_CANCELLED: &str = "installation cancelled";
@@ -228,6 +234,40 @@ pub fn perform_install_full(
     let dir = plan.install_dir.clone();
     log.line(&format!("install dir: {}", dir.display()));
 
+    // Registry access: the caller's store when given, else the
+    // platform default (real registry on Windows, none elsewhere).
+    let mut fallback_store = platform::registry_store();
+    let mut store: Option<&mut dyn RegistryStore> = match (ctx.registry.take(), &mut fallback_store)
+    {
+        (Some(s), _) => Some(s),
+        (None, Some(b)) => Some(&mut **b),
+        (None, None) => None,
+    };
+
+    // File associations: capture the pre-install registry state BEFORE
+    // anything is written, so install.json can record the previous
+    // default handler + whether the ProgId key is ours to delete later.
+    // A prior install's records feed the upgrade carry-forward.
+    let prior_associations: Vec<AssociationRecord> = if ctx.dry_run {
+        Vec::new()
+    } else {
+        fs::read_to_string(dir.join("install.json"))
+            .ok()
+            .and_then(|t| parse_install_json(&t))
+            .map(|r| r.associations)
+            .unwrap_or_default()
+    };
+    let assoc_records: Vec<AssociationRecord> = if ctx.dry_run || cfg.file_associations.is_empty() {
+        Vec::new()
+    } else {
+        match &store {
+            Some(s) => {
+                capture_association_records(cfg, plan.registry_root, &**s, &prior_associations)
+            }
+            None => synth_association_records(cfg, &prior_associations),
+        }
+    };
+
     if !ctx.dry_run {
         // Collision handling: a foreign non-empty target needs an
         // explicit overwrite decision (GUI confirm / CLI --force).
@@ -279,16 +319,33 @@ pub fn perform_install_full(
         log.line(&format!("wrote {}", f.display()));
     }
     if !ctx.dry_run {
-        // install.json records files + scope + tray/minimized choices.
+        // install.json records files + scope + tray/minimized choices
+        // + the association state captured above.
         let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
         fs::write(
             dir.join("install.json"),
-            install_json(cfg, opts, &dir, &rel_files),
+            install_json(cfg, opts, &dir, &rel_files, &assoc_records),
         )?;
         // The uninstaller is this same binary, copied in as Uninstall.exe.
         let uninst = dir.join("Uninstall.exe");
         if self_exe != uninst && self_exe.exists() {
             let _ = fs::copy(self_exe, &uninst);
+        }
+        // Registry writes (Apps & Features + file associations) go
+        // through the store; shortcuts / Run entry stay in platform.
+        if let Some(s) = &mut store {
+            for w in &plan.registry {
+                s.set_value(w.root, &w.key, &w.name, &w.value);
+            }
+        }
+        for a in &plan.associations {
+            log.line(&format!(
+                "file association {} -> {} (opens with {})",
+                a.extension, a.prog_id, a.target
+            ));
+        }
+        if !plan.associations.is_empty() {
+            platform::assoc_changed();
         }
         platform::after_files(cfg, opts, &dir, &plan);
     }
@@ -344,6 +401,7 @@ pub fn uninstall_plan(
 /// Uninstall operation: shortcuts, Run entry and Apps & Features entry
 /// are removed by `platform` (driven by the uninstall plan, so extra
 /// shortcuts go too); files are removed here.
+#[allow(clippy::too_many_arguments)]
 pub fn perform_uninstall(
     cfg: &InstallerConfig,
     scope: Scope,
@@ -353,10 +411,53 @@ pub fn perform_uninstall(
     dry_run: bool,
     log: &mut InstallLog,
 ) -> io::Result<PathBuf> {
+    perform_uninstall_store(
+        cfg,
+        scope,
+        local_app_data,
+        program_files,
+        custom_dir,
+        dry_run,
+        log,
+        None,
+    )
+}
+
+/// [`perform_uninstall`] with an explicit registry store (tests pass a
+/// [`MemoryRegistry`](crate::MemoryRegistry); `None` = platform
+/// default). File associations recorded in `install.json` are undone
+/// through the store before any files are removed.
+#[allow(clippy::too_many_arguments)]
+pub fn perform_uninstall_store(
+    cfg: &InstallerConfig,
+    scope: Scope,
+    local_app_data: &Path,
+    program_files: &Path,
+    custom_dir: Option<&Path>,
+    dry_run: bool,
+    log: &mut InstallLog,
+    registry: Option<&mut dyn RegistryStore>,
+) -> io::Result<PathBuf> {
     let plan = uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir);
     let dir = plan.install_dir.clone();
     log.line(&format!("uninstall dir: {}", dir.display()));
     if !dry_run {
+        if !plan.associations.is_empty() {
+            let mut fallback_store = platform::registry_store();
+            let store: Option<&mut dyn RegistryStore> = match (registry, &mut fallback_store) {
+                (Some(s), _) => Some(s),
+                (None, Some(b)) => Some(&mut **b),
+                (None, None) => None,
+            };
+            if let Some(s) = store {
+                let lines =
+                    remove_associations(cfg, plan.registry_root, &dir, &plan.associations, s);
+                for l in lines {
+                    log.line(&l);
+                }
+                platform::assoc_changed();
+            }
+        }
         platform::before_file_removal(cfg, scope, &dir, &plan);
         if dir.exists() {
             // Remove everything except a running Uninstall.exe copy,
@@ -382,7 +483,7 @@ pub fn perform_uninstall(
 pub mod platform {
     use super::*;
     use crate::win;
-    use crate::{RegistryWrite, ShortcutLocation};
+    use crate::ShortcutLocation;
 
     /// Apply the plan: shortcuts (incl. extras), Run entry, registry.
     pub fn after_files(
@@ -426,20 +527,18 @@ pub mod platform {
         if let Some((name, cmd)) = &plan.run_entry {
             let _ = win::set_run_value_raw(name, cmd);
         }
-        for w in &plan.registry {
-            apply_registry(w);
-        }
+        // Registry writes from the plan are applied by the caller
+        // through the RegistryStore (see perform_install_full).
     }
 
-    fn apply_registry(w: &RegistryWrite) {
-        match &w.value {
-            crate::RegValue::Sz(v) => {
-                let _ = win::set_registry_sz(w.root, &w.key, &w.name, v);
-            }
-            crate::RegValue::Dword(d) => {
-                let _ = win::set_registry_dword(w.root, &w.key, &w.name, *d);
-            }
-        }
+    /// The real registry, as a store.
+    pub fn registry_store() -> Option<Box<dyn RegistryStore>> {
+        Some(Box::new(win::WinRegistry))
+    }
+
+    /// Notify Explorer that associations changed (SHChangeNotify).
+    pub fn assoc_changed() {
+        win::assoc_changed();
     }
 
     pub fn before_file_removal(
@@ -478,6 +577,10 @@ pub mod platform {
         _plan: &InstallPlan,
     ) {
     }
+    pub fn registry_store() -> Option<Box<dyn RegistryStore>> {
+        None
+    }
+    pub fn assoc_changed() {}
     pub fn before_file_removal(
         _cfg: &InstallerConfig,
         _scope: Scope,

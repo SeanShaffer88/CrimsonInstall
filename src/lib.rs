@@ -50,6 +50,137 @@ pub struct ExtraShortcut {
     pub start_menu: bool,
 }
 
+/// One `[[file_association]]` entry, fully resolved (defaults applied,
+/// extension normalized). Registration writes the classic
+/// `Software\Classes` entries under HKCU (per-user installs) or HKLM
+/// (system installs).
+///
+/// HONEST WINDOWS LIMIT: on Windows 10/11 the *default* handler for an
+/// extension is governed by the user's `UserChoice` key, which is
+/// hash-protected and cannot be set programmatically (we do not attempt
+/// UserChoice hash hacks). Writing the Classes registration makes this
+/// program the default where Windows still honours legacy defaults and
+/// lists it in **Open With** everywhere; an existing `UserChoice` wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileAssociation {
+    /// Normalized: lowercase, leading dot (e.g. ".sax").
+    pub extension: String,
+    pub prog_id: String,
+    pub description: String,
+    /// Payload-relative file that opens the document.
+    pub target: String,
+    /// Icon spec, `"<payload-relative file>,<index>"` before resolution.
+    pub icon: String,
+    /// Arguments appended after the quoted target path in the open
+    /// command (default `"%1"`).
+    pub command_args: String,
+}
+
+/// Raw `[[file_association]]` fields as written in `installer.toml`
+/// (empty string = unset). Resolved by [`FileAssociation::resolve`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileAssociationRaw {
+    pub extension: String,
+    pub prog_id: String,
+    pub description: String,
+    pub target: String,
+    pub icon: String,
+    pub command_args: String,
+}
+
+/// Normalize an extension: trim, lowercase, ensure the leading dot.
+/// The body after the dot must be non-empty ASCII alphanumeric —
+/// anything else (separators, spaces, inner dots) is rejected.
+pub fn normalize_extension(raw: &str) -> Result<String, ConfigError> {
+    let body = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ConfigError(format!(
+            "bad file_association extension: {raw:?} (expected e.g. \".sax\")"
+        )));
+    }
+    Ok(format!(".{body}"))
+}
+
+/// Keep only ProgId-safe characters: `[A-Za-z0-9._-]`.
+pub fn sanitize_prog_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect()
+}
+
+impl FileAssociation {
+    /// Apply defaults + validation to raw section fields. `prog_id`
+    /// defaults to `<SanitizedProgramName>.<CapitalizedExtStem>`
+    /// (e.g. program "SecondApp" + ".sax" → "SecondApp.Sax"),
+    /// `description` to "<ProgramName> File", `target` to the program's
+    /// `exe_name`, `icon` to "<target>,0", `command_args` to `"%1"`.
+    pub fn resolve(
+        program_name: &str,
+        exe_name: &str,
+        raw: &FileAssociationRaw,
+    ) -> Result<Self, ConfigError> {
+        let extension = normalize_extension(&raw.extension)?;
+        let prog_id = if raw.prog_id.trim().is_empty() {
+            let prog = sanitize_prog_id(program_name);
+            let prog = if prog.is_empty() {
+                "App".to_string()
+            } else {
+                prog
+            };
+            let stem = &extension[1..];
+            let mut stem_chars = stem.chars();
+            let cap = match stem_chars.next() {
+                Some(c) => c.to_ascii_uppercase().to_string() + stem_chars.as_str(),
+                None => stem.to_string(),
+            };
+            format!("{prog}.{cap}")
+        } else {
+            let p = sanitize_prog_id(raw.prog_id.trim());
+            if p.is_empty() {
+                return Err(ConfigError(format!(
+                    "bad file_association prog_id: {:?}",
+                    raw.prog_id
+                )));
+            }
+            p
+        };
+        let description = if raw.description.trim().is_empty() {
+            format!("{program_name} File")
+        } else {
+            raw.description.trim().to_string()
+        };
+        let target = if raw.target.trim().is_empty() {
+            exe_name.to_string()
+        } else {
+            raw.target.trim().replace('\\', "/")
+        };
+        if target.is_empty() || target.contains("..") {
+            return Err(ConfigError(format!(
+                "bad file_association target: {:?}",
+                raw.target
+            )));
+        }
+        let icon = if raw.icon.trim().is_empty() {
+            format!("{target},0")
+        } else {
+            raw.icon.trim().to_string()
+        };
+        let command_args = if raw.command_args.trim().is_empty() {
+            "\"%1\"".to_string()
+        } else {
+            raw.command_args.trim().to_string()
+        };
+        Ok(Self {
+            extension,
+            prog_id,
+            description,
+            target,
+            icon,
+            command_args,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerConfig {
     pub program_name: String,
@@ -83,6 +214,8 @@ pub struct InstallerConfig {
     pub failure_message: String,
     pub compression: Compression,
     pub extra_shortcuts: Vec<ExtraShortcut>,
+    // v0.4.0 addition.
+    pub file_associations: Vec<FileAssociation>,
 }
 
 impl InstallerConfig {
@@ -129,6 +262,7 @@ impl Default for InstallerConfig {
             failure_message: String::new(),
             compression: Compression::Store,
             extra_shortcuts: Vec::new(),
+            file_associations: Vec::new(),
         }
     }
 }
@@ -169,12 +303,14 @@ fn strip_value(raw: &str) -> String {
 }
 
 /// Hand-written parser for the `installer.toml` subset: flat
-/// `key = value` lines plus repeated `[[extra_shortcut]]` sections.
-/// No external TOML crate, by design.
+/// `key = value` lines plus repeated `[[extra_shortcut]]` and
+/// `[[file_association]]` sections. No external TOML crate, by design.
 pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut in_extra = false;
+    let mut in_assoc = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -183,10 +319,18 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line == "[[extra_shortcut]]" {
             extras.push(BTreeMap::new());
             in_extra = true;
+            in_assoc = false;
+            continue;
+        }
+        if line == "[[file_association]]" {
+            assocs.push(BTreeMap::new());
+            in_assoc = true;
+            in_extra = false;
             continue;
         }
         if line.starts_with('[') {
             in_extra = false;
+            in_assoc = false;
             continue;
         }
         let Some(eq) = line.find('=') else {
@@ -204,6 +348,10 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         };
         if in_extra {
             if let Some(m) = extras.last_mut() {
+                m.insert(key, value);
+            }
+        } else if in_assoc {
+            if let Some(m) = assocs.last_mut() {
                 m.insert(key, value);
             }
         } else {
@@ -320,6 +468,33 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             desktop: ebool("desktop", false)?,
             start_menu: ebool("start_menu", true)?,
         });
+    }
+    for m in &assocs {
+        let raw = FileAssociationRaw {
+            extension: m.get("extension").cloned().unwrap_or_default(),
+            prog_id: m.get("prog_id").cloned().unwrap_or_default(),
+            description: m.get("description").cloned().unwrap_or_default(),
+            target: m.get("target").cloned().unwrap_or_default(),
+            icon: m.get("icon").cloned().unwrap_or_default(),
+            command_args: m.get("command_args").cloned().unwrap_or_default(),
+        };
+        if raw.extension.trim().is_empty() {
+            return Err(ConfigError(
+                "[[file_association]] entry is missing extension".to_string(),
+            ));
+        }
+        let assoc = FileAssociation::resolve(&cfg.program_name, &cfg.exe_name, &raw)?;
+        if cfg
+            .file_associations
+            .iter()
+            .any(|a| a.extension == assoc.extension)
+        {
+            return Err(ConfigError(format!(
+                "duplicate file_association extension: {}",
+                assoc.extension
+            )));
+        }
+        cfg.file_associations.push(assoc);
     }
     if cfg.program_name.is_empty() {
         return Err(ConfigError("program_name must not be empty".to_string()));
@@ -570,6 +745,22 @@ fn json_bool(b: bool) -> &'static str {
     }
 }
 
+/// One association record as a JSON object (shared by `install.json`
+/// and the uninstall plan JSON).
+pub fn association_record_json(r: &AssociationRecord) -> String {
+    let prev = match &r.previous_default {
+        Some(p) => format!("\"{}\"", json_escape(p)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"extension\": \"{}\", \"prog_id\": \"{}\", \"previous_default\": {}, \"created_progid\": {}}}",
+        json_escape(&r.extension),
+        json_escape(&r.prog_id),
+        prev,
+        json_bool(r.created_progid)
+    )
+}
+
 /// The `install.json` written into the target directory. The installed
 /// app reads the tray / minimized / autostart choices here at startup;
 /// the uninstaller reads the file list and shortcut names here.
@@ -578,6 +769,7 @@ pub fn install_json(
     opts: &install::InstallOptions,
     dir: &Path,
     files: &[String],
+    associations: &[AssociationRecord],
 ) -> String {
     let files_json: Vec<String> = files
         .iter()
@@ -596,8 +788,9 @@ pub fn install_json(
             )
         })
         .collect();
+    let assocs_json: Vec<String> = associations.iter().map(association_record_json).collect();
     format!(
-        "{{\n  \"program_name\": \"{}\",\n  \"version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}]\n}}\n",
+        "{{\n  \"program_name\": \"{}\",\n  \"version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
         json_escape(&cfg.program_name),
         json_escape(&cfg.version),
         json_escape(&cfg.publisher),
@@ -611,6 +804,7 @@ pub fn install_json(
         json_bool(opts.start_minimized),
         files_json.join(", "),
         extras_json.join(", "),
+        assocs_json.join(", "),
     )
 }
 
@@ -649,6 +843,360 @@ pub struct RegistryWrite {
     pub value: RegValue,
 }
 
+// ------------------------------------------------------- registry model
+
+/// A registry as operations: the install/uninstall logic reads and
+/// writes through this trait so it is fully host-testable. The Windows
+/// platform layer implements it over the real registry (`src/win.rs`);
+/// tests use [`MemoryRegistry`].
+pub trait RegistryStore {
+    /// Current REG_SZ value, or `None` when the value/key is absent.
+    fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String>;
+    fn key_exists(&self, root: &str, key: &str) -> bool;
+    fn set_value(&mut self, root: &str, key: &str, name: &str, value: &RegValue);
+    fn delete_value(&mut self, root: &str, key: &str, name: &str);
+    /// Delete a key and everything under it.
+    fn delete_tree(&mut self, root: &str, key: &str);
+}
+
+/// In-memory [`RegistryStore`] — the host model the tests drive.
+#[derive(Debug, Default)]
+pub struct MemoryRegistry {
+    values: BTreeMap<(String, String, String), RegValue>,
+    keys: std::collections::BTreeSet<(String, String)>,
+}
+
+impl MemoryRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Test/inspection helper: is there any value under `key`?
+    pub fn has_values_under(&self, root: &str, key: &str) -> bool {
+        let prefix = format!("{key}\\");
+        self.values
+            .keys()
+            .any(|(r, k, _)| r == root && (k == key || k.starts_with(&prefix)))
+    }
+}
+
+impl RegistryStore for MemoryRegistry {
+    fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String> {
+        match self
+            .values
+            .get(&(root.to_string(), key.to_string(), name.to_string()))
+        {
+            Some(RegValue::Sz(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    fn key_exists(&self, root: &str, key: &str) -> bool {
+        self.keys.contains(&(root.to_string(), key.to_string()))
+    }
+    fn set_value(&mut self, root: &str, key: &str, name: &str, value: &RegValue) {
+        self.keys.insert((root.to_string(), key.to_string()));
+        self.values.insert(
+            (root.to_string(), key.to_string(), name.to_string()),
+            value.clone(),
+        );
+    }
+    fn delete_value(&mut self, root: &str, key: &str, name: &str) {
+        self.values
+            .remove(&(root.to_string(), key.to_string(), name.to_string()));
+    }
+    fn delete_tree(&mut self, root: &str, key: &str) {
+        let prefix = format!("{key}\\");
+        self.keys
+            .retain(|(r, k)| !(r == root && (k == key || k.starts_with(&prefix))));
+        self.values
+            .retain(|(r, k, _), _| !(r == root && (k == key || k.starts_with(&prefix))));
+    }
+}
+
+// ------------------------------------------------------- file associations
+
+/// An association resolved against a concrete install dir: absolute
+/// target, resolved icon spec and the full open command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociationPlan {
+    pub extension: String,
+    pub prog_id: String,
+    pub description: String,
+    /// Absolute path of the file that opens the document.
+    pub target: String,
+    /// Icon spec with the payload file expanded to its absolute path.
+    pub icon: String,
+    /// `"<abs target>" <command_args>`.
+    pub command: String,
+}
+
+pub fn classes_ext_key(extension: &str) -> String {
+    format!("Software\\Classes\\{extension}")
+}
+
+pub fn classes_progid_key(prog_id: &str) -> String {
+    format!("Software\\Classes\\{prog_id}")
+}
+
+/// Join a payload-relative path onto the install dir (string form, for
+/// registry values). Absolute inputs pass through unchanged.
+fn abs_in_dir(dir: &Path, rel: &str) -> String {
+    if rel.contains(':') || rel.starts_with('\\') {
+        return rel.replace('/', "\\");
+    }
+    let base = dir.to_string_lossy();
+    format!(
+        "{}\\{}",
+        base.trim_end_matches(['\\', '/']),
+        rel.replace('/', "\\")
+    )
+}
+
+/// Expand an icon spec: the file part of `"<file>,<index>"` (or a bare
+/// file) becomes absolute when it names a payload-relative file.
+fn resolve_icon(icon: &str, dir: &Path) -> String {
+    let (file, index) = match icon.rfind(',') {
+        Some(pos) => {
+            let tail = &icon[pos + 1..];
+            let digits = tail.strip_prefix('-').unwrap_or(tail);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                (&icon[..pos], Some(tail))
+            } else {
+                (icon, None)
+            }
+        }
+        None => (icon, None),
+    };
+    let abs = abs_in_dir(dir, file);
+    match index {
+        Some(i) => format!("{abs},{i}"),
+        None => abs,
+    }
+}
+
+/// Resolve a config's associations against an install dir.
+pub fn association_plans(cfg: &InstallerConfig, dir: &Path) -> Vec<AssociationPlan> {
+    cfg.file_associations
+        .iter()
+        .map(|a| {
+            let target = abs_in_dir(dir, &a.target);
+            AssociationPlan {
+                extension: a.extension.clone(),
+                prog_id: a.prog_id.clone(),
+                description: a.description.clone(),
+                command: format!("\"{target}\" {}", a.command_args),
+                icon: resolve_icon(&a.icon, dir),
+                target,
+            }
+        })
+        .collect()
+}
+
+/// The registry writes one association produces, as plan data:
+/// extension default → ProgId, OpenWithProgids listing, ProgId
+/// description / DefaultIcon / shell\open\command. See the UserChoice
+/// note on [`FileAssociation`] — these writes register the program;
+/// they cannot override a user's protected default-handler choice.
+pub fn association_registry_writes(
+    root: &'static str,
+    plans: &[AssociationPlan],
+) -> Vec<RegistryWrite> {
+    let mut out = Vec::new();
+    for p in plans {
+        let ext_key = classes_ext_key(&p.extension);
+        let pid_key = classes_progid_key(&p.prog_id);
+        let sz = |key: String, name: &str, value: &str| RegistryWrite {
+            root,
+            key,
+            name: name.to_string(),
+            value: RegValue::Sz(value.to_string()),
+        };
+        out.push(sz(ext_key.clone(), "", &p.prog_id));
+        out.push(sz(format!("{ext_key}\\OpenWithProgids"), &p.prog_id, ""));
+        out.push(sz(pid_key.clone(), "", &p.description));
+        out.push(sz(format!("{pid_key}\\DefaultIcon"), "", &p.icon));
+        out.push(sz(
+            format!("{pid_key}\\shell\\open\\command"),
+            "",
+            &p.command,
+        ));
+    }
+    out
+}
+
+/// Every association target must name a payload file. Checked at plan
+/// time (install) and at pack time, like other config errors.
+pub fn validate_association_targets(
+    cfg: &InstallerConfig,
+    payload_files: &[String],
+) -> Result<(), String> {
+    for a in &cfg.file_associations {
+        if !payload_files.iter().any(|f| f == &a.target) {
+            return Err(format!(
+                "file_association target {:?} (for {}) is not in the payload",
+                a.target, a.extension
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What `install.json` records per association so uninstall can undo
+/// exactly what install did — and nothing anyone else did since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociationRecord {
+    pub extension: String,
+    pub prog_id: String,
+    /// The extension key's default value before we wrote ours
+    /// (`None` = there was none).
+    pub previous_default: Option<String>,
+    /// True when the ProgId key did not exist before this install
+    /// (we created it, so uninstall may delete the whole tree).
+    pub created_progid: bool,
+}
+
+/// Capture the pre-install registry state for the config's
+/// associations. Upgrade rule: when the extension's current default is
+/// already OUR ProgId (a previous install of ours), the recorded
+/// `previous_default` carries forward the ORIGINAL pre-first-install
+/// value from the prior record — never our own ProgId.
+pub fn capture_association_records(
+    cfg: &InstallerConfig,
+    root: &str,
+    store: &dyn RegistryStore,
+    prior: &[AssociationRecord],
+) -> Vec<AssociationRecord> {
+    cfg.file_associations
+        .iter()
+        .map(|a| {
+            let cur = store.get_sz(root, &classes_ext_key(&a.extension), "");
+            let prior_match = prior
+                .iter()
+                .find(|r| r.extension == a.extension && r.prog_id == a.prog_id);
+            let previous_default = match prior_match {
+                Some(p) if cur.as_deref() == Some(a.prog_id.as_str()) => p.previous_default.clone(),
+                _ => cur,
+            };
+            let created_progid = if !store.key_exists(root, &classes_progid_key(&a.prog_id)) {
+                true
+            } else {
+                prior_match.map(|p| p.created_progid).unwrap_or(false)
+            };
+            AssociationRecord {
+                extension: a.extension.clone(),
+                prog_id: a.prog_id.clone(),
+                previous_default,
+                created_progid,
+            }
+        })
+        .collect()
+}
+
+/// Records for the no-registry-access path (host model without a
+/// store): prior values carry forward by extension, the rest defaults.
+pub fn synth_association_records(
+    cfg: &InstallerConfig,
+    prior: &[AssociationRecord],
+) -> Vec<AssociationRecord> {
+    cfg.file_associations
+        .iter()
+        .map(|a| {
+            let p = prior.iter().find(|r| r.extension == a.extension);
+            AssociationRecord {
+                extension: a.extension.clone(),
+                prog_id: a.prog_id.clone(),
+                previous_default: p.and_then(|p| p.previous_default.clone()),
+                created_progid: p.map(|p| p.created_progid).unwrap_or(true),
+            }
+        })
+        .collect()
+}
+
+/// Undo associations at uninstall, carefully:
+/// - the OpenWithProgids value is always ours → removed;
+/// - the ProgId tree is removed only when we created it, or its current
+///   content still matches what we wrote (recomputed from the config);
+///   otherwise it is left in place and logged;
+/// - the extension default is restored to the recorded previous value
+///   (or our value deleted when there was none) — but only while the
+///   current value is still ours; a default another program claimed
+///   since install is left alone and logged.
+///
+/// Returns human-readable log lines.
+pub fn remove_associations(
+    cfg: &InstallerConfig,
+    root: &str,
+    dir: &Path,
+    records: &[AssociationRecord],
+    store: &mut dyn RegistryStore,
+) -> Vec<String> {
+    let plans = association_plans(cfg, dir);
+    let mut logs = Vec::new();
+    for rec in records {
+        let ext_key = classes_ext_key(&rec.extension);
+        let pid_key = classes_progid_key(&rec.prog_id);
+        store.delete_value(root, &format!("{ext_key}\\OpenWithProgids"), &rec.prog_id);
+        let expected = plans
+            .iter()
+            .find(|p| p.prog_id == rec.prog_id && p.extension == rec.extension);
+        let content_matches = match expected {
+            Some(p) => {
+                store.get_sz(root, &pid_key, "").as_deref() == Some(p.description.as_str())
+                    && store
+                        .get_sz(root, &format!("{pid_key}\\DefaultIcon"), "")
+                        .as_deref()
+                        == Some(p.icon.as_str())
+                    && store
+                        .get_sz(root, &format!("{pid_key}\\shell\\open\\command"), "")
+                        .as_deref()
+                        == Some(p.command.as_str())
+            }
+            None => false,
+        };
+        if rec.created_progid || content_matches {
+            store.delete_tree(root, &pid_key);
+            logs.push(format!(
+                "removed file association {} ({})",
+                rec.extension, rec.prog_id
+            ));
+        } else {
+            logs.push(format!(
+                "left ProgId {} in place: its content changed since install",
+                rec.prog_id
+            ));
+        }
+        let cur = store.get_sz(root, &ext_key, "");
+        match &rec.previous_default {
+            Some(prev) => {
+                if cur.as_deref() == Some(rec.prog_id.as_str()) {
+                    store.set_value(root, &ext_key, "", &RegValue::Sz(prev.clone()));
+                    logs.push(format!(
+                        "restored {} default handler to {prev}",
+                        rec.extension
+                    ));
+                } else if cur.as_deref() != Some(prev.as_str()) && cur.is_some() {
+                    logs.push(format!(
+                        "left {} default handler ({}) in place: changed since install",
+                        rec.extension,
+                        cur.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            None => {
+                if cur.as_deref() == Some(rec.prog_id.as_str()) {
+                    store.delete_value(root, &ext_key, "");
+                } else if cur.is_some() {
+                    logs.push(format!(
+                        "left {} default handler ({}) in place: changed since install",
+                        rec.extension,
+                        cur.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+        }
+    }
+    logs
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFile {
     pub rel: String,
@@ -662,6 +1210,9 @@ pub struct InstallPlan {
     pub total_bytes: u64,
     pub shortcuts: Vec<ShortcutSpec>,
     pub registry: Vec<RegistryWrite>,
+    /// File associations resolved against the install dir (their
+    /// registry writes are also in `registry`).
+    pub associations: Vec<AssociationPlan>,
     /// (value name, command) for HKCU\...\Run, when autostart is on.
     pub run_entry: Option<(String, String)>,
     pub uninstall_key: String,
@@ -747,6 +1298,11 @@ pub fn build_install_plan(
     } else {
         "HKCU"
     };
+    // Association targets must exist in the payload (config error,
+    // surfaced at install / dry-run time like at pack time).
+    let file_names: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+    validate_association_targets(cfg, &file_names).map_err(ArchiveError)?;
+    let associations = association_plans(cfg, &dir);
     let key = uninstall_key_path(&cfg.program_name);
     let dir_s = dir.to_string_lossy().to_string();
     let sz = |name: &str, value: String| RegistryWrite {
@@ -755,7 +1311,7 @@ pub fn build_install_plan(
         name: name.to_string(),
         value: RegValue::Sz(value),
     };
-    let registry = vec![
+    let mut registry = vec![
         sz("DisplayName", cfg.program_name.clone()),
         sz("DisplayVersion", cfg.version.clone()),
         sz("Publisher", cfg.publisher.clone()),
@@ -784,6 +1340,7 @@ pub fn build_install_plan(
             value: RegValue::Dword(1),
         },
     ];
+    registry.extend(association_registry_writes(root, &associations));
     let run_entry = if opts.autostart {
         let exe = dir.join(&cfg.exe_name).to_string_lossy().to_string();
         let cmd = if opts.start_minimized {
@@ -803,6 +1360,7 @@ pub fn build_install_plan(
         total_bytes: total,
         shortcuts,
         registry,
+        associations,
         run_entry,
     })
 }
@@ -859,14 +1417,30 @@ pub fn install_plan_json(plan: &InstallPlan) -> String {
         ),
         None => "null".to_string(),
     };
+    let associations: Vec<String> = plan
+        .associations
+        .iter()
+        .map(|a| {
+            format!(
+                "{{\"extension\":\"{}\",\"prog_id\":\"{}\",\"description\":\"{}\",\"target\":\"{}\",\"icon\":\"{}\",\"command\":\"{}\"}}",
+                json_escape(&a.extension),
+                json_escape(&a.prog_id),
+                json_escape(&a.description),
+                json_escape(&a.target),
+                json_escape(&a.icon),
+                json_escape(&a.command)
+            )
+        })
+        .collect();
     format!(
-        "{{\"install_dir\":\"{}\",\"total_bytes\":{},\"files\":[{}],\"shortcuts\":[{}],\"registry\":[{}],\"run_entry\":{}}}",
+        "{{\"install_dir\":\"{}\",\"total_bytes\":{},\"files\":[{}],\"shortcuts\":[{}],\"registry\":[{}],\"run_entry\":{},\"associations\":[{}]}}",
         json_escape(&plan.install_dir.to_string_lossy()),
         plan.total_bytes,
         files.join(","),
         shortcuts.join(","),
         registry.join(","),
-        run
+        run,
+        associations.join(",")
     )
 }
 
@@ -921,6 +1495,81 @@ pub struct InstalledRecord {
     pub files: Vec<String>,
     pub shortcut_names: Vec<String>,
     pub autostart: bool,
+    pub associations: Vec<AssociationRecord>,
+}
+
+/// Parse the `associations` array of objects out of install.json.
+fn json_association_records(text: &str) -> Vec<AssociationRecord> {
+    let Some(at) = text.find("\"associations\"") else {
+        return Vec::new();
+    };
+    let region = &text[at..];
+    let Some(open) = region.find('[') else {
+        return Vec::new();
+    };
+    let region = &region[open + 1..];
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, c) in region.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        let obj = &region[s..=i];
+                        let (Some(extension), Some(prog_id)) = (
+                            json_string_field(obj, "extension"),
+                            json_string_field(obj, "prog_id"),
+                        ) else {
+                            continue;
+                        };
+                        // previous_default is a string or JSON null.
+                        let previous_default = match obj.find("\"previous_default\"") {
+                            Some(p) => {
+                                let rest =
+                                    obj[p + 18..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
+                                if rest.starts_with('"') {
+                                    json_string_field(obj, "previous_default")
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        };
+                        out.push(AssociationRecord {
+                            extension,
+                            prog_id,
+                            previous_default,
+                            created_progid: json_bool_field(obj, "created_progid"),
+                        });
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    out
 }
 
 fn json_string_field(text: &str, key: &str) -> Option<String> {
@@ -1027,6 +1676,7 @@ pub fn parse_install_json(text: &str) -> Option<InstalledRecord> {
         files,
         shortcut_names,
         autostart: json_bool_field(text, "autostart"),
+        associations: json_association_records(text),
     })
 }
 
@@ -1041,6 +1691,7 @@ pub struct UninstallPlan {
     pub registry_key: String,
     pub registry_root: &'static str,
     pub run_entry: Option<String>,
+    pub associations: Vec<AssociationRecord>,
     pub has_record: bool,
 }
 
@@ -1081,6 +1732,7 @@ pub fn build_uninstall_plan(
             } else {
                 None
             },
+            associations: rec.associations,
             has_record: true,
         },
         None => UninstallPlan {
@@ -1094,6 +1746,19 @@ pub fn build_uninstall_plan(
             registry_key: uninstall_key_path(&cfg.program_name),
             registry_root: root,
             run_entry: None,
+            // No record: best effort from the config — previous
+            // defaults are unknown (null) and ProgId trees are only
+            // removed when their content still matches what we write.
+            associations: cfg
+                .file_associations
+                .iter()
+                .map(|a| AssociationRecord {
+                    extension: a.extension.clone(),
+                    prog_id: a.prog_id.clone(),
+                    previous_default: None,
+                    created_progid: false,
+                })
+                .collect(),
             has_record: false,
         },
     }
@@ -1128,9 +1793,22 @@ pub fn uninstall_plan_text(plan: &UninstallPlan) -> String {
     if let Some(name) = &plan.run_entry {
         s.push_str(&format!("  - Auto-start entry \"{name}\"\n"));
     }
-    s.push_str(
-        "\nWill NOT be removed:\n  - Anything outside the install folder\n  - Your documents, settings, or data stored elsewhere\n",
-    );
+    for a in &plan.associations {
+        match &a.previous_default {
+            Some(prev) => s.push_str(&format!(
+                "  - File association {} ({}); the previous handler \"{}\" will be restored\n",
+                a.extension, a.prog_id, prev
+            )),
+            None => s.push_str(&format!(
+                "  - File association {} ({})\n",
+                a.extension, a.prog_id
+            )),
+        }
+    }
+    s.push_str("\nWill NOT be removed:\n  - Anything outside the install folder\n  - Your documents, settings, or data stored elsewhere\n");
+    if !plan.associations.is_empty() {
+        s.push_str("  - Any file association another program has claimed since install\n");
+    }
     s
 }
 
@@ -1145,8 +1823,13 @@ pub fn uninstall_plan_json(plan: &UninstallPlan) -> String {
         .iter()
         .map(|f| format!("\"{}\"", json_escape(f)))
         .collect();
+    let associations: Vec<String> = plan
+        .associations
+        .iter()
+        .map(association_record_json)
+        .collect();
     format!(
-        "{{\"program_name\":\"{}\",\"install_dir\":\"{}\",\"file_count\":{},\"files\":[{}],\"shortcuts\":[{}],\"registry_key\":\"{} \\\\{}\",\"run_entry\":{},\"has_record\":{}}}",
+        "{{\"program_name\":\"{}\",\"install_dir\":\"{}\",\"file_count\":{},\"files\":[{}],\"shortcuts\":[{}],\"registry_key\":\"{} \\\\{}\",\"run_entry\":{},\"has_record\":{},\"associations\":[{}]}}",
         json_escape(&plan.program_name),
         json_escape(&plan.install_dir.to_string_lossy()),
         plan.files.len(),
@@ -1158,6 +1841,7 @@ pub fn uninstall_plan_json(plan: &UninstallPlan) -> String {
             Some(n) => format!("\"{}\"", json_escape(n)),
             None => "null".to_string(),
         },
-        json_bool(plan.has_record)
+        json_bool(plan.has_record),
+        associations.join(",")
     )
 }

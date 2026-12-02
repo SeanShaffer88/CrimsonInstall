@@ -74,5 +74,23 @@ pub fn installer_config() -> InstallerConfig {
                 start_menu: *start_menu,
             })
             .collect(),
+        file_associations: FILE_ASSOCIATIONS
+            .iter()
+            .filter_map(|(ext, prog_id, desc, target, icon, args)| {
+                crate::FileAssociation::resolve(
+                    PROGRAM_NAME,
+                    EXE_NAME,
+                    &crate::FileAssociationRaw {
+                        extension: ext.to_string(),
+                        prog_id: prog_id.to_string(),
+                        description: desc.to_string(),
+                        target: target.to_string(),
+                        icon: icon.to_string(),
+                        command_args: args.to_string(),
+                    },
+                )
+                .ok()
+            })
+            .collect(),
     }
 }

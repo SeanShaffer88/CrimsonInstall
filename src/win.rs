@@ -17,9 +17,9 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
@@ -423,6 +423,136 @@ pub fn set_registry_dword(root: &str, key: &str, name: &str, value: u32) -> std:
 /// Set the HKCU Run value from a fully-formed command string (plan form).
 pub fn set_run_value_raw(name: &str, command: &str) -> std::io::Result<()> {
     set_sz(RUN_KEY, HKEY_CURRENT_USER, name, command)
+}
+
+// ------------------------------------------------------- v0.4.0 helpers
+
+/// Read a REG_SZ value by root name; `None` when absent or not a
+/// string. An empty `name` reads the key's default value.
+pub fn get_registry_sz(root: &str, key: &str, name: &str) -> Option<String> {
+    unsafe {
+        let key_w = wide(key);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = RegOpenKeyExW(root_key(root), key_w.as_ptr(), 0, KEY_READ, &mut hkey);
+        if st != 0 {
+            return None;
+        }
+        let name_w = wide(name);
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let st = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if st != 0 || ty != REG_SZ || len == 0 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+        let mut len2 = (buf.len() * 2) as u32;
+        let st = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr() as *mut u8,
+            &mut len2,
+        );
+        RegCloseKey(hkey);
+        if st != 0 {
+            return None;
+        }
+        let n = ((len2 as usize) / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        Some(s.trim_end_matches('\0').to_string())
+    }
+}
+
+pub fn registry_key_exists(root: &str, key: &str) -> bool {
+    unsafe {
+        let key_w = wide(key);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = RegOpenKeyExW(root_key(root), key_w.as_ptr(), 0, KEY_READ, &mut hkey);
+        if st == 0 {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn delete_registry_value(root: &str, key: &str, name: &str) -> std::io::Result<()> {
+    unsafe {
+        let key_w = wide(key);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = RegOpenKeyExW(root_key(root), key_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        let name_w = wide(name);
+        let st2 = RegDeleteValueW(hkey, name_w.as_ptr());
+        RegCloseKey(hkey);
+        if st2 != 0 {
+            return Err(std::io::Error::from_raw_os_error(st2 as i32));
+        }
+        Ok(())
+    }
+}
+
+/// Delete a key and all its subkeys (RegDeleteTreeW).
+pub fn delete_registry_tree(root: &str, key: &str) -> std::io::Result<()> {
+    let key_w = wide(key);
+    unsafe {
+        let st = RegDeleteTreeW(root_key(root), key_w.as_ptr());
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        Ok(())
+    }
+}
+
+/// Tell Explorer the association landscape changed, so Open With /
+/// icons refresh without a restart (SHCNE_ASSOCCHANGED).
+pub fn assoc_changed() {
+    use windows_sys::Win32::UI::Shell::SHChangeNotify;
+    unsafe {
+        // SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0.
+        SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
+    }
+}
+
+/// The real registry behind the [`crate::RegistryStore`] trait —
+/// the platform side of the association capture/removal logic.
+pub struct WinRegistry;
+
+impl crate::RegistryStore for WinRegistry {
+    fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String> {
+        get_registry_sz(root, key, name)
+    }
+    fn key_exists(&self, root: &str, key: &str) -> bool {
+        registry_key_exists(root, key)
+    }
+    fn set_value(&mut self, root: &str, key: &str, name: &str, value: &crate::RegValue) {
+        match value {
+            crate::RegValue::Sz(v) => {
+                let _ = set_registry_sz(root, key, name, v);
+            }
+            crate::RegValue::Dword(d) => {
+                let _ = set_registry_dword(root, key, name, *d);
+            }
+        }
+    }
+    fn delete_value(&mut self, root: &str, key: &str, name: &str) {
+        let _ = delete_registry_value(root, key, name);
+    }
+    fn delete_tree(&mut self, root: &str, key: &str) {
+        let _ = delete_registry_tree(root, key);
+    }
 }
 
 /// Running Windows build number (e.g. 22000 = Windows 11 21H2).
