@@ -1,0 +1,10 @@
+SampleApp
+=========
+
+This is the sample payload for the CrimsonInstall template.
+
+To package your own project:
+1. Delete these sample files.
+2. Drop your program's files into this payload/ folder.
+3. Edit installer.toml at the repo root (name, version, exe_name, options).
+4. Rebuild. No code changes are needed.
