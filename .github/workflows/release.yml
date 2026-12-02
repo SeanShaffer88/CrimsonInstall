@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  stage:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Stage dist (scripts/build-release.ps1)
+        shell: pwsh
+        run: scripts/build-release.ps1
+      - name: Create GitHub release with staged assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/CrimsonInstall-*-x64-Setup.exe
+            dist/CrimsonInstall-*-x64-Portable.zip
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
