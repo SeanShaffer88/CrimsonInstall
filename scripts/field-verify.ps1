@@ -100,6 +100,26 @@ if ($json -and $json.autostart) {
     Check 'Run autostart value present' ($null -ne $run.$Program) $run.$Program
 }
 
+# --- File associations (only when install.json records them) ----------------
+# Note: these check the Software\Classes registration. Whether the file
+# actually OPENS with the program by default also depends on the user's
+# UserChoice (hash-protected; the installer cannot set it) — see
+# docs/FIELD_VERIFICATION.md Run 5 for the manual Open With check.
+if ($json -and $json.associations) {
+    foreach ($a in $json.associations) {
+        $extKey = "$root\SOFTWARE\Classes\$($a.extension)"
+        $pidKey = "$root\SOFTWARE\Classes\$($a.prog_id)"
+        $extItem = Get-Item $extKey -ErrorAction SilentlyContinue
+        $cur = if ($extItem) { $extItem.GetValue('') } else { $null }
+        Check "association default: $($a.extension)" ($cur -eq $a.prog_id) "$cur"
+        $owp = Get-ItemProperty "$extKey\OpenWithProgids" -ErrorAction SilentlyContinue
+        Check "association OpenWithProgids: $($a.extension)" ($null -ne $owp -and $null -ne $owp.$($a.prog_id))
+        Check "association ProgId exists: $($a.prog_id)" (Test-Path $pidKey)
+        $cmd = Get-ItemProperty "$pidKey\shell\open\command" -ErrorAction SilentlyContinue
+        Check "association open command: $($a.prog_id)" ($null -ne $cmd -and $cmd.'(default)' -like "*$InstallDir*") $cmd.'(default)'
+    }
+}
+
 # --- Uninstall + residual scan ---------------------------------------------
 if ($Uninstall) {
     $un = Join-Path $InstallDir 'Uninstall.exe'
@@ -114,6 +134,24 @@ if ($Uninstall) {
         if ($json -and $json.autostart) {
             $run = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
             Check 'Run autostart value removed' ($null -eq $run.$Program)
+        }
+        if ($json -and $json.associations) {
+            foreach ($a in $json.associations) {
+                $extKey = "$root\SOFTWARE\Classes\$($a.extension)"
+                $pidKey = "$root\SOFTWARE\Classes\$($a.prog_id)"
+                $owp = Get-ItemProperty "$extKey\OpenWithProgids" -ErrorAction SilentlyContinue
+                Check "association OpenWithProgids removed: $($a.extension)" ($null -eq $owp -or $null -eq $owp.$($a.prog_id))
+                if ($a.created_progid) {
+                    Check "association ProgId removed: $($a.prog_id)" (-not (Test-Path $pidKey))
+                }
+                $extItem = Get-Item $extKey -ErrorAction SilentlyContinue
+                $cur = if ($extItem) { $extItem.GetValue('') } else { $null }
+                if ($a.previous_default) {
+                    Check "association default restored: $($a.extension)" ($cur -eq $a.previous_default) "$cur"
+                } else {
+                    Check "association default removed: $($a.extension)" ($cur -ne $a.prog_id) "$cur"
+                }
+            }
         }
         $leftover = Get-ChildItem (Split-Path $InstallDir) -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like "*$Program*" }
