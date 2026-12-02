@@ -646,3 +646,122 @@ fn no_stamp_pack_strip_identity_via_cli() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = PathBuf::new();
 }
+
+// ------------------------------------------------- directory order
+
+/// One resource-directory entry key, as serialized in the raw bytes.
+#[derive(Debug, PartialEq)]
+enum RawEnt {
+    Name(Vec<u16>),
+    Id(u16),
+}
+
+/// Walk every resource directory of a PE in serialized order, reading
+/// the raw .rsrc bytes (not the library's tree model), and return each
+/// directory's entry keys in file order.
+fn raw_resource_dirs(pe: &[u8]) -> Vec<Vec<RawEnt>> {
+    let u16_at = |b: &[u8], off: usize| u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
+    let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let e_lfanew = u32_at(pe, 0x3C) as usize;
+    let coff = e_lfanew + 4;
+    let nsec = u16_at(pe, coff + 2) as usize;
+    let opt_size = u16_at(pe, coff + 16) as usize;
+    let opt = coff + 20;
+    let dd = opt + 112 + 2 * 8; // resource data directory (index 2)
+    let rsrc_rva = u32_at(pe, dd);
+    let sec0 = opt + opt_size;
+    let mut base = 0usize;
+    for i in 0..nsec {
+        let s = sec0 + i * 40;
+        let vs = u32_at(pe, s + 8);
+        let va = u32_at(pe, s + 12);
+        let raw = u32_at(pe, s + 20);
+        if rsrc_rva >= va && rsrc_rva < va + vs.max(1) {
+            base = (raw + (rsrc_rva - va)) as usize;
+            break;
+        }
+    }
+    assert!(base > 0, "resource section located");
+    fn walk(pe: &[u8], base: usize, off: usize, out: &mut Vec<Vec<RawEnt>>) {
+        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let named = u16_at(pe, base + off + 12) as usize;
+        let ids = u16_at(pe, base + off + 14) as usize;
+        let mut ents = Vec::new();
+        let mut subdirs = Vec::new();
+        for i in 0..named + ids {
+            let e = base + off + 16 + i * 8;
+            let name_field = u32_at(pe, e);
+            let off_field = u32_at(pe, e + 4);
+            if name_field & 0x8000_0000 != 0 {
+                let so = base + (name_field & 0x7FFF_FFFF) as usize;
+                let len = u16_at(pe, so) as usize;
+                let units: Vec<u16> = (0..len).map(|j| u16_at(pe, so + 2 + j * 2)).collect();
+                ents.push(RawEnt::Name(units));
+            } else {
+                ents.push(RawEnt::Id(name_field as u16));
+            }
+            if off_field & 0x8000_0000 != 0 {
+                subdirs.push((off_field & 0x7FFF_FFFF) as usize);
+            }
+        }
+        out.push(ents);
+        for sd in subdirs {
+            walk(pe, base, sd, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(pe, base, 0, &mut out);
+    out
+}
+
+#[test]
+fn stamped_resource_directories_are_in_loader_order() {
+    // Regression (v0.6.1): stamp_pe removed and re-added RT_ICON, so
+    // the rebuilt root directory came out 14, 16, 24, 3. The Windows
+    // resource loader binary-searches ID entries, missed RT_ICON, and
+    // the packed installer showed the generic icon even though the
+    // icon bytes were stamped correctly. Every directory must
+    // serialize named entries first (ordinal order), then ID entries
+    // strictly ascending.
+    let stub = stub_pe();
+    let images = project_icon_images();
+    let stamped = stamp_pe(&stub, &identity(), Some(&images)).expect("stamp");
+    let dirs = raw_resource_dirs(&stamped);
+    assert!(dirs.len() > 1, "fixture has nested directories");
+    let root_ids: Vec<u16> = dirs[0]
+        .iter()
+        .map(|e| match e {
+            RawEnt::Id(id) => *id,
+            RawEnt::Name(_) => panic!("root entries are IDs in this fixture"),
+        })
+        .collect();
+    assert_eq!(
+        root_ids,
+        vec![RT_ICON, RT_GROUP_ICON, RT_VERSION, RT_MANIFEST],
+        "root directory in ascending type order"
+    );
+    for dir in &dirs {
+        let mut seen_id = false;
+        let mut prev_id: Option<u16> = None;
+        let mut prev_name: Option<&Vec<u16>> = None;
+        for ent in dir {
+            match ent {
+                RawEnt::Name(units) => {
+                    assert!(!seen_id, "named entry after an ID entry");
+                    if let Some(p) = prev_name {
+                        assert!(p.as_slice() < units.as_slice(), "names in ordinal order");
+                    }
+                    prev_name = Some(units);
+                }
+                RawEnt::Id(id) => {
+                    seen_id = true;
+                    if let Some(p) = prev_id {
+                        assert!(p < *id, "ID entries strictly ascending");
+                    }
+                    prev_id = Some(*id);
+                }
+            }
+        }
+    }
+}
