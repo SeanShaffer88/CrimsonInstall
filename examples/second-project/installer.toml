@@ -1,0 +1,16 @@
+# Worked example for packager mode (see docs/AI_PACKAGING.md).
+# Pack it with:
+#   crimsoninstall pack --manifest examples/second-project/installer.toml \
+#     --payload examples/second-project/payload --stub <stub.exe> \
+#     --out SecondApp-v2.5-x64-Setup.exe
+program_name = "SecondApp"
+version = "2.5"
+tagline = "A second, different project packaged from the same stub"
+exe_name = "SecondApp.bat"
+publisher = "Sean Shaffer"
+license_file = "license.txt"
+default_scope = "user"
+show_autostart = false
+show_tray = true
+show_minimized = true
+compression = "deflate"
