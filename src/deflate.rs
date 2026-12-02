@@ -245,11 +245,17 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    max_output: usize,
 ) -> Result<(), DeflateError> {
     loop {
         let sym = lit.decode(r)?;
         match sym {
-            0..=255 => out.push(sym as u8),
+            0..=255 => {
+                if out.len() >= max_output {
+                    return err("inflated output exceeds limit");
+                }
+                out.push(sym as u8)
+            }
             256 => return Ok(()),
             257..=285 => {
                 let idx = (sym - 257) as usize;
@@ -257,6 +263,9 @@ fn inflate_block(
                     return err("bad length symbol");
                 }
                 let len = LENGTH_BASE[idx] as usize + r.bits(LENGTH_EXTRA[idx])? as usize;
+                if out.len() + len > max_output {
+                    return err("inflated output exceeds limit");
+                }
                 let dsym = dist.decode(r)?;
                 if dsym as usize >= 30 {
                     return err("bad distance symbol");
@@ -281,8 +290,20 @@ const CLEN_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-/// Complete inflate of a raw DEFLATE stream.
+/// Hard ceiling on inflated output when the caller does not state an
+/// expected size: a crafted stream must not allocate without bound.
+pub const MAX_INFLATE_OUTPUT: usize = 1 << 30;
+
+/// Complete inflate of a raw DEFLATE stream, capped at
+/// [`MAX_INFLATE_OUTPUT`] bytes of output.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
+    inflate_limited(data, MAX_INFLATE_OUTPUT)
+}
+
+/// Complete inflate of a raw DEFLATE stream. Fails as soon as the
+/// output would exceed `max_output` bytes, so a small crafted stream
+/// cannot force an unbounded allocation (decompression bomb).
+pub fn inflate_limited(data: &[u8], max_output: usize) -> Result<Vec<u8>, DeflateError> {
     let mut r = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -303,12 +324,15 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
                 if r.pos + len > data.len() {
                     return err("stored block data truncated");
                 }
+                if out.len() + len > max_output {
+                    return err("inflated output exceeds limit");
+                }
                 out.extend_from_slice(&data[r.pos..r.pos + len]);
                 r.pos += len;
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block(&mut r, &lit, &dist, &mut out)?;
+                inflate_block(&mut r, &lit, &dist, &mut out, max_output)?;
             }
             2 => {
                 let hlit = r.bits(5)? as usize + 257;
@@ -365,7 +389,7 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
                 }
                 let lit = Huffman::from_lengths(&lengths[..hlit])?;
                 let dist = Huffman::from_lengths(&lengths[hlit..])?;
-                inflate_block(&mut r, &lit, &dist, &mut out)?;
+                inflate_block(&mut r, &lit, &dist, &mut out, max_output)?;
             }
             _ => return err("reserved block type"),
         }

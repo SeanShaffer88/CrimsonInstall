@@ -8,7 +8,7 @@
 //! stored blocks). The reverse direction (Rust deflate → Python zlib
 //! decompress) is verified in the release gate, not in-process.
 
-use crimsoninstall::deflate::{deflate, inflate};
+use crimsoninstall::deflate::{deflate, inflate, inflate_limited};
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -174,4 +174,19 @@ fn deflate_tiny_input_picks_fixed_block() {
     let packed = deflate(b"hi");
     assert_eq!(inflate(&packed).expect("inflate"), b"hi".to_vec());
     assert_eq!(btype(&packed), 1, "tiny input should keep the fixed block");
+}
+
+#[test]
+fn inflate_output_cap() {
+    // Highly compressible data: a small stream that inflates large is
+    // exactly the decompression-bomb shape the cap exists for.
+    let original = vec![7u8; 100_000];
+    let packed = deflate(&original);
+    assert!(packed.len() < original.len() / 10);
+    assert_eq!(
+        inflate_limited(&packed, original.len()).expect("exact cap fits"),
+        original
+    );
+    assert!(inflate_limited(&packed, original.len() - 1).is_err());
+    assert!(inflate_limited(&packed, 0).is_err());
 }

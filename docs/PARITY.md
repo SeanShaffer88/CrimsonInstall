@@ -3,11 +3,11 @@
 | Brief requirement | Implementation | Where |
 |---|---|---|
 | Native Windows 11 x64, static, zero runtime deps | Rust + windows-sys 0.59 only; `+crt-static` for windows-gnu (`.cargo/config.toml`) | `Cargo.toml` |
-| Charcoal + crimson, compact centered single window | `#1A1A1E` bg, `#DC2645` owner-draw primaries, centered 540×430, minimal chrome + DWM dark title bar | `src/main.rs` gui |
+| Charcoal + crimson, compact centered single window | `#1A1A1E` bg, `#AC1E36` owner-draw primaries, centered 540×430, minimal chrome + DWM dark title bar | `src/main.rs` gui |
 | Single-view transitions, no sidebar | Control groups shown/hidden in the same window | `src/main.rs` gui |
 | Header "Built by Sean Shaffer" | View 1 header static, crimson | View 1 |
 | Dynamic program name/version/tagline | Generated constants from `installer.toml` | `build.rs`, `src/config.rs` |
-| License hyperlink opens plain-text license in default editor | Link static writes embedded license to `%TEMP%\<Prog>-license.txt`, `ShellExecuteW` open | View 1, `src/win.rs` |
+| License accessible from the welcome screen | **Read License** button swaps to the in-window reader; the v0.1.0 editor hyperlink was removed in v0.7.1 at SEAN's direction | View 1 / license view |
 | Prominent Continue button | Owner-draw crimson default push button | View 1 |
 | Per-user scope, no UAC | `%LocalAppData%\Programs\<Prog>` | `resolve_install_dir` |
 | System-wide scope, UAC | `%ProgramFiles%\<Prog>`; elevated relaunch via `runas` with serialized args when not elevated | `src/main.rs`, `src/win.rs`, `src/cli.rs` |
@@ -41,7 +41,7 @@ borderless) is justified in the README, as the brief allowed.
 | 5. Custom icon | Implemented for template mode (`icon_file`); pack mode keeps the stub's icon (documented) | `build.rs`, `docs/AI_PACKAGING.md` |
 | 6. Progress detail | Implemented — callback carries file/files/bytes; GUI detail line, CLI `--verbose` lines, `--json` final summary only | `src/install.rs`, `src/main.rs` |
 | 7. Post-install actions | Implemented — Launch now / Open install folder / View log; failure view View log + Copy log path | GUI View 3 |
-| 8. License viewer | Implemented — Read here swaps to a read-only in-window view with Back; editor link kept | GUI View 1 / license view |
+| 8. License viewer | Implemented — Read License swaps to a read-only in-window view with Back; the editor hyperlink was removed in v0.7.1 | GUI View 1 / license view |
 | 9. Richer installer.toml | Implemented — `install_dir_name`, `default_*`, `min_windows_build` (GetVersionExW check), `success_message` / `failure_message`; parser + serializer + schema doc updated | `src/lib.rs`, `src/bundle.rs`, `build.rs` |
 | 9b. File associations / extra registered files | **Implemented in v0.4.0** — see the v0.4.0 section below | `src/lib.rs`, `src/install.rs`, `src/win.rs`, `tests/v04_tests.rs` |
 | 10. Multiple executables | Implemented — `[[extra_shortcut]]` repeated-section syntax (chosen over full array-of-tables); extras get shortcuts only, recorded in `install.json`, removed on uninstall; parse/plan/uninstall tests | `src/lib.rs`, `src/install.rs` |

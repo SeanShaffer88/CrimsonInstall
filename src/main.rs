@@ -477,13 +477,14 @@ mod gui {
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
-        FrameRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
-        DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
+        FrameRect, InvalidateRect, LineTo, MoveToEx, Rectangle, SelectObject, SetBkColor,
+        SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+        HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
-        InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ICC_PROGRESS_CLASS,
-        INITCOMMONCONTROLSEX, PBM_SETPOS, PROGRESS_CLASSW,
+        InitCommonControlsEx, DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, PBM_SETPOS,
+        PROGRESS_CLASSW,
     };
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -492,18 +493,15 @@ mod gui {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const BG: u32 = 0x001E1A1A; // COLORREF 0x00BBGGRR for #1A1A1E
-    const CRIMSON: u32 = 0x004526DC; // #DC2645
+    const CRIMSON: u32 = 0x00361EAC; // #AC1E36 (darkened in v0.7.1; #DC2645 read as pink)
     const WHITE: u32 = 0x00FFFFFF;
     const GRAY: u32 = 0x00B8B3AD;
     const SURFACE: u32 = 0x002E2A2A; // #2A2A2E, plain-button fill
-    const LINK: u32 = 0x00937AFF; // #FF7A93 light crimson-pink, readable on charcoal
     const WM_APP_PROGRESS: u32 = WM_APP + 10;
     const WM_APP_DONE: u32 = WM_APP + 11;
 
     const SS_CENTER: u32 = 0x0001;
-    const SS_NOTIFY: u32 = 0x0100;
     const ID_CONTINUE: i32 = 100;
-    const ID_LICENSE: i32 = 101;
     const ID_RADIO_USER: i32 = 200;
     const ID_RADIO_SYSTEM: i32 = 201;
     const ID_EDIT_PATH: i32 = 202;
@@ -521,8 +519,9 @@ mod gui {
     const ID_LAUNCH: i32 = 303;
     const ID_HEADER: i32 = 400;
     const ID_TITLE: i32 = 401;
-    const ID_SUBTITLE: i32 = 402;
+    const ID_TAGLINE: i32 = 402;
     const ID_HEADING2: i32 = 403;
+    const ID_VERSION: i32 = 404;
     // v0.3.0 views + actions.
     const ID_READ_HERE: i32 = 102;
     const ID_LIC_EDIT: i32 = 110;
@@ -556,6 +555,22 @@ mod gui {
             std::sync::Arc<std::sync::Mutex<Option<crimsoninstall::install::ProgressInfo>>>,
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
+        // Check/radio state lives here, not in the controls. The
+        // checkbox/radio controls are created BS_OWNERDRAW (0xB), and
+        // that value fills the whole button-type nibble — the
+        // BS_AUTOCHECKBOX (0x3) / BS_AUTORADIOBUTTON (0x9) bits OR'd
+        // with it collapse back to 0xB, a plain push button. Push
+        // buttons keep no check state, so BM_GETCHECK always read
+        // "unchecked": the glyphs never painted a mark and
+        // collect_options saw every option as off (v0.7.1 fix; the
+        // v0.7.0 association master switch had the same bug).
+        opt_system_scope: bool,
+        opt_desktop: bool,
+        opt_start_menu: bool,
+        opt_autostart: bool,
+        opt_tray: bool,
+        opt_minimized: bool,
+        opt_associate: bool,
     }
 
     fn w(s: &str) -> Vec<u16> {
@@ -597,17 +612,6 @@ mod gui {
         SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
     }
 
-    unsafe fn is_checked(hwnd: HWND) -> bool {
-        SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT
-    }
-    unsafe fn set_checked(hwnd: HWND, on: bool) {
-        SendMessageW(
-            hwnd,
-            BM_SETCHECK,
-            if on { BST_CHECKED } else { BST_UNCHECKED } as WPARAM,
-            0,
-        );
-    }
     unsafe fn get_text(hwnd: HWND) -> String {
         let len = GetWindowTextLengthW(hwnd);
         if len <= 0 {
@@ -651,8 +655,8 @@ mod gui {
         }
     }
 
-    // LoadIconW takes MAKEINTRESOURCE(1): an integer cast to a pointer,
-    // which clippy's dangling-pointer lint misreads.
+    // LoadIconW / LoadImageW take MAKEINTRESOURCE(1): an integer cast
+    // to a pointer, which clippy's dangling-pointer lint misreads.
     #[allow(clippy::manual_dangling_ptr)]
     pub fn run() -> ExitCode {
         unsafe {
@@ -665,19 +669,36 @@ mod gui {
             let hinst = GetModuleHandleW(std::ptr::null());
             let class_name = w("CrimsonInstallWindow");
             let bg = CreateSolidBrush(BG);
-            let wc = WNDCLASSW {
+            // The exe's icon is resource id 1 (embedded by build.rs in
+            // template mode, stamped from the project's icon_file in
+            // pack mode). Register both the big and small class icons
+            // and set them on the window explicitly — with only the
+            // legacy WNDCLASSW hIcon, the title bar and taskbar fell
+            // back to the generic Windows icon (v0.7.1 fix).
+            let hicon = LoadIconW(hinst, (1usize) as *const u16);
+            let hicon_sm = LoadImageW(
+                hinst,
+                (1usize) as *const u16,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                0,
+            ) as HICON;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: LoadIconW(hinst, (1usize) as *const u16),
+                hIcon: hicon,
                 hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
                 hbrBackground: bg,
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
+                hIconSm: hicon_sm,
             };
-            RegisterClassW(&wc);
+            RegisterClassExW(&wc);
             let cfg = config::active().cfg.clone();
             let title = w(&cfg.title());
             // Centered, minimal chrome: caption + system menu + minimize only
@@ -710,6 +731,12 @@ mod gui {
             );
             if hwnd.is_null() {
                 return ExitCode::FAILURE;
+            }
+            if !hicon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, hicon as LPARAM);
+            }
+            if !hicon_sm.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, hicon_sm as LPARAM);
             }
             // Dark title bar to match the charcoal theme.
             let dark: i32 = 1;
@@ -770,8 +797,7 @@ mod gui {
         };
         let header_font = make_font(dpi, 14, 600, false);
         let title_font = make_font(dpi, 32, 700, false);
-        let subtitle_font = make_font(dpi, 14, 400, false);
-        let link_font = make_font(dpi, 13, 400, true);
+        let tagline_font = make_font(dpi, 11, 400, false);
         let body_font = make_font(dpi, 12, 400, false);
         let button_font = make_font(dpi, 15, 700, false);
         let mut st = Box::new(State {
@@ -787,8 +813,7 @@ mod gui {
             fonts: vec![
                 header_font,
                 title_font,
-                subtitle_font,
-                link_font,
+                tagline_font,
                 body_font,
                 button_font,
             ],
@@ -797,6 +822,15 @@ mod gui {
             progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             pending_opts: None,
             log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
+            // Checkbox defaults come from installer.toml `default_*`
+            // keys; the scope default from `default_scope`.
+            opt_system_scope: cfg.default_scope == Scope::System,
+            opt_desktop: cfg.default_desktop,
+            opt_start_menu: cfg.default_start_menu,
+            opt_autostart: cfg.default_autostart,
+            opt_tray: cfg.default_tray,
+            opt_minimized: cfg.default_minimized,
+            opt_associate: cfg.default_associate,
         });
 
         // ---- View 1: Welcome & License
@@ -827,35 +861,50 @@ mod gui {
             hinst,
         );
         set_font(title, title_font);
-        let sub_text = if cfg.tagline.is_empty() {
-            format!("Version {}", cfg.version)
-        } else {
-            format!("Version {}  -  {}", cfg.version, cfg.tagline)
-        };
-        let subtitle = make_control(
+        // The tagline sits under the program name in a smaller font,
+        // in a box tall enough to wrap to two lines — the old layout
+        // put "Version {v} - {tagline}" on one 14pt line and long
+        // taglines were cut off at the window edge (v0.7.1 fix). The
+        // version gets its own line under the tagline.
+        let tagline = make_control(
             hwnd,
             "STATIC",
-            &sub_text,
+            &cfg.tagline,
             SS_CENTER,
-            10,
-            138,
-            520,
-            28,
-            ID_SUBTITLE,
+            40,
+            132,
+            460,
+            44,
+            ID_TAGLINE,
             hinst,
         );
-        let license = make_control(
+        set_font(tagline, tagline_font);
+        let version = make_control(
             hwnd,
             "STATIC",
-            "View License Agreement",
-            SS_CENTER | SS_NOTIFY,
+            &format!("Version {}", cfg.version),
+            SS_CENTER,
             0,
             182,
             540,
-            28,
-            ID_LICENSE,
+            24,
+            ID_VERSION,
             hinst,
         );
+        set_font(version, body_font);
+        if cfg.tagline.is_empty() {
+            // No tagline: the version line moves up under the title.
+            ShowWindow(tagline, SW_HIDE);
+            SetWindowPos(
+                version,
+                std::ptr::null_mut(),
+                0,
+                140,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
         let cont = make_control(
             hwnd,
             "BUTTON",
@@ -868,24 +917,22 @@ mod gui {
             ID_CONTINUE,
             hinst,
         );
-        let read_here = make_control(
+        let read_license = make_control(
             hwnd,
             "BUTTON",
-            "Read here",
+            "Read License",
             BS_OWNERDRAW as u32,
-            205,
+            185,
             218,
-            130,
+            170,
             34,
             ID_READ_HERE,
             hinst,
         );
         set_font(header, header_font);
-        set_font(subtitle, subtitle_font);
-        set_font(license, link_font);
         set_font(cont, button_font);
-        set_font(read_here, body_font);
-        for h in [header, title, subtitle, license, cont, read_here] {
+        set_font(read_license, body_font);
+        for h in [header, title, tagline, version, cont, read_license] {
             st.view1.push(h);
         }
         if cfg.built_by.is_empty() {
@@ -955,7 +1002,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install for me only  (%LocalAppData%)",
-            (BS_OWNERDRAW | BS_AUTORADIOBUTTON) as u32 | WS_GROUP,
+            BS_OWNERDRAW as u32 | WS_GROUP,
             40,
             58,
             460,
@@ -967,7 +1014,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install for all users  (Program Files, needs admin)",
-            (BS_OWNERDRAW | BS_AUTORADIOBUTTON) as u32,
+            BS_OWNERDRAW as u32,
             40,
             88,
             460,
@@ -1005,7 +1052,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Create Desktop shortcut",
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             166,
             440,
@@ -1017,7 +1064,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Create Start Menu shortcut",
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             196,
             440,
@@ -1029,7 +1076,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Auto-start at Windows login",
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             226,
             440,
@@ -1041,7 +1088,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Run in system tray",
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             256,
             440,
@@ -1053,7 +1100,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Start minimized to system tray",
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             286,
             440,
@@ -1078,7 +1125,7 @@ mod gui {
             hwnd,
             "BUTTON",
             &assoc_text,
-            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
+            BS_OWNERDRAW as u32,
             40,
             316,
             460,
@@ -1158,15 +1205,8 @@ mod gui {
         }
         set_font(install, button_font);
         st.view2.push(heading);
-        set_checked(radio_user, cfg.default_scope == Scope::User);
-        set_checked(radio_sys, cfg.default_scope == Scope::System);
-        // Checkbox defaults come from installer.toml `default_*` keys.
-        set_checked(chk_assoc, cfg.default_associate);
-        set_checked(chk_desktop, cfg.default_desktop);
-        set_checked(chk_menu, cfg.default_start_menu);
-        set_checked(chk_auto, cfg.default_autostart);
-        set_checked(chk_tray, cfg.default_tray);
-        set_checked(chk_min, cfg.default_minimized);
+        // Check/radio defaults already live in the State option
+        // fields (initialized from the config at the top of this fn).
         if !cfg.show_autostart {
             ShowWindow(chk_auto, SW_HIDE);
         }
@@ -1191,7 +1231,7 @@ mod gui {
             ID_STATUS,
             hinst,
         );
-        set_font(status, subtitle_font);
+        set_font(status, header_font);
         let detail = make_control(
             hwnd, "STATIC", "", SS_CENTER, 20, 118, 500, 28, ID_DETAIL, hinst,
         );
@@ -1343,9 +1383,9 @@ mod gui {
         st
     }
 
-    unsafe fn update_path_edit(hwnd: HWND, _st: &State) {
+    unsafe fn update_path_edit(hwnd: HWND, st: &State) {
         let cfg = config::active().cfg.clone();
-        let scope = if is_checked(GetDlgItem(hwnd, ID_RADIO_SYSTEM)) {
+        let scope = if st.opt_system_scope {
             Scope::System
         } else {
             Scope::User
@@ -1355,9 +1395,9 @@ mod gui {
         set_text(GetDlgItem(hwnd, ID_EDIT_PATH), &dir.to_string_lossy());
     }
 
-    unsafe fn collect_options(hwnd: HWND) -> (InstallOptions, PathBuf) {
+    unsafe fn collect_options(hwnd: HWND, st: &State) -> (InstallOptions, PathBuf) {
         let cfg = config::active().cfg.clone();
-        let scope = if is_checked(GetDlgItem(hwnd, ID_RADIO_SYSTEM)) {
+        let scope = if st.opt_system_scope {
             Scope::System
         } else {
             Scope::User
@@ -1376,13 +1416,12 @@ mod gui {
             InstallOptions {
                 scope,
                 custom_dir: custom,
-                desktop_shortcut: is_checked(GetDlgItem(hwnd, ID_CHK_DESKTOP)),
-                start_menu_shortcut: is_checked(GetDlgItem(hwnd, ID_CHK_STARTMENU)),
-                associate_files: is_checked(GetDlgItem(hwnd, ID_ASSOC)),
-                autostart: cfg.show_autostart && is_checked(GetDlgItem(hwnd, ID_CHK_AUTOSTART)),
-                run_in_tray: cfg.show_tray && is_checked(GetDlgItem(hwnd, ID_CHK_TRAY)),
-                start_minimized: cfg.show_minimized
-                    && is_checked(GetDlgItem(hwnd, ID_CHK_MINIMIZED)),
+                desktop_shortcut: st.opt_desktop,
+                start_menu_shortcut: st.opt_start_menu,
+                associate_files: st.opt_associate,
+                autostart: cfg.show_autostart && st.opt_autostart,
+                run_in_tray: cfg.show_tray && st.opt_tray,
+                start_minimized: cfg.show_minimized && st.opt_minimized,
             },
             dir,
         )
@@ -1507,13 +1546,8 @@ mod gui {
                 }
                 let st = &*ptr;
                 let hdc = wparam as *mut c_void as *mut _;
-                let id = GetDlgCtrlID(lparam as HWND);
                 SetBkMode(hdc, TRANSPARENT as i32);
-                if id == ID_LICENSE {
-                    SetTextColor(hdc, LINK);
-                } else {
-                    SetTextColor(hdc, WHITE);
-                }
+                SetTextColor(hdc, WHITE);
                 st.bg_brush as LRESULT
             }
             WM_CTLCOLORBTN => {
@@ -1575,12 +1609,23 @@ mod gui {
                         // Owner-drawn check/radio: themed controls would
                         // paint the caption in system colours on a light
                         // box; here the caption is white on charcoal and
-                        // the glyph is a charcoal box/circle with a
-                        // crimson mark when checked.
+                        // the glyph is a charcoal box/circle with a bold
+                        // crimson mark when checked. The checked state
+                        // comes from the State fields — the controls are
+                        // plain owner-draw push buttons and keep no
+                        // check state of their own (see State).
                         FillRect(dis.hDC, &dis.rcItem, st.bg_brush);
-                        let checked =
-                            SendMessageW(dis.hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
-                        let glyph = 18;
+                        let checked = match id {
+                            ID_RADIO_USER => !st.opt_system_scope,
+                            ID_RADIO_SYSTEM => st.opt_system_scope,
+                            ID_CHK_DESKTOP => st.opt_desktop,
+                            ID_CHK_STARTMENU => st.opt_start_menu,
+                            ID_CHK_AUTOSTART => st.opt_autostart,
+                            ID_CHK_TRAY => st.opt_tray,
+                            ID_ASSOC => st.opt_associate,
+                            _ => st.opt_minimized,
+                        };
+                        let glyph = 20;
                         let top = dis.rcItem.top + (dis.rcItem.bottom - dis.rcItem.top - glyph) / 2;
                         let g = RECT {
                             left: dis.rcItem.left,
@@ -1589,7 +1634,7 @@ mod gui {
                             bottom: top + glyph,
                         };
                         if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
-                            let pen = CreatePen(PS_SOLID, 1, GRAY);
+                            let pen = CreatePen(PS_SOLID, 2, GRAY);
                             let old_pen = SelectObject(dis.hDC, pen);
                             let old_brush = SelectObject(dis.hDC, st.bg_brush);
                             Ellipse(dis.hDC, g.left, g.top, g.right, g.bottom);
@@ -1597,6 +1642,7 @@ mod gui {
                             SelectObject(dis.hDC, old_pen);
                             DeleteObject(pen);
                             if checked {
+                                // Solid crimson dot, 10px across.
                                 let pen2 = CreatePen(PS_SOLID, 1, CRIMSON);
                                 let old_pen2 = SelectObject(dis.hDC, pen2);
                                 let old_brush2 = SelectObject(dis.hDC, st.crimson_brush);
@@ -1605,17 +1651,30 @@ mod gui {
                                 SelectObject(dis.hDC, old_pen2);
                                 DeleteObject(pen2);
                             }
+                        } else if checked {
+                            // Crimson box with a white check mark.
+                            let pen = CreatePen(PS_SOLID, 1, CRIMSON);
+                            let old_pen = SelectObject(dis.hDC, pen);
+                            let old_brush = SelectObject(dis.hDC, st.crimson_brush);
+                            Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
+                            SelectObject(dis.hDC, old_brush);
+                            SelectObject(dis.hDC, old_pen);
+                            DeleteObject(pen);
+                            let pen2 = CreatePen(PS_SOLID, 2, WHITE);
+                            let old_pen2 = SelectObject(dis.hDC, pen2);
+                            MoveToEx(dis.hDC, g.left + 4, g.top + 10, std::ptr::null_mut());
+                            LineTo(dis.hDC, g.left + 8, g.top + 15);
+                            LineTo(dis.hDC, g.left + 16, g.top + 5);
+                            SelectObject(dis.hDC, old_pen2);
+                            DeleteObject(pen2);
                         } else {
-                            FrameRect(dis.hDC, &g, st.border_brush);
-                            if checked {
-                                let inner = RECT {
-                                    left: g.left + 4,
-                                    top: g.top + 4,
-                                    right: g.right - 4,
-                                    bottom: g.bottom - 4,
-                                };
-                                FillRect(dis.hDC, &inner, st.crimson_brush);
-                            }
+                            let pen = CreatePen(PS_SOLID, 2, GRAY);
+                            let old_pen = SelectObject(dis.hDC, pen);
+                            let old_brush = SelectObject(dis.hDC, st.bg_brush);
+                            Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
+                            SelectObject(dis.hDC, old_brush);
+                            SelectObject(dis.hDC, old_pen);
+                            DeleteObject(pen);
                         }
                         rc.left += glyph + 10;
                         DrawTextW(
@@ -1661,21 +1720,35 @@ mod gui {
                         }
                         0
                     }
-                    ID_LICENSE => {
-                        let cfg = config::active().cfg.clone();
-                        let path =
-                            std::env::temp_dir().join(format!("{}-license.txt", cfg.program_name));
-                        let _ = std::fs::write(&path, &config::active().license);
-                        win::open_with_default_app(&path);
-                        0
-                    }
                     ID_BACK => {
                         show(&st.view2, false);
                         show(&st.view1, true);
                         0
                     }
                     ID_RADIO_USER | ID_RADIO_SYSTEM => {
+                        // The radios are plain owner-draw push buttons:
+                        // a click only notifies, so the scope state is
+                        // kept in State and both glyphs are repainted.
+                        st.opt_system_scope = id == ID_RADIO_SYSTEM;
+                        InvalidateRect(GetDlgItem(hwnd, ID_RADIO_USER), std::ptr::null(), 1);
+                        InvalidateRect(GetDlgItem(hwnd, ID_RADIO_SYSTEM), std::ptr::null(), 1);
                         update_path_edit(hwnd, st);
+                        0
+                    }
+                    ID_CHK_DESKTOP | ID_CHK_STARTMENU | ID_CHK_AUTOSTART | ID_CHK_TRAY
+                    | ID_CHK_MINIMIZED | ID_ASSOC => {
+                        // Same story as the radios: toggle the State
+                        // field and repaint the glyph.
+                        let slot = match id {
+                            ID_CHK_DESKTOP => &mut st.opt_desktop,
+                            ID_CHK_STARTMENU => &mut st.opt_start_menu,
+                            ID_CHK_AUTOSTART => &mut st.opt_autostart,
+                            ID_CHK_TRAY => &mut st.opt_tray,
+                            ID_ASSOC => &mut st.opt_associate,
+                            _ => &mut st.opt_minimized,
+                        };
+                        *slot = !*slot;
+                        InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
                         0
                     }
                     ID_BROWSE => {
@@ -1709,7 +1782,7 @@ mod gui {
                         0
                     }
                     ID_INSTALL => {
-                        let (opts, dir) = collect_options(hwnd);
+                        let (opts, dir) = collect_options(hwnd, st);
                         let cfg = config::active().cfg.clone();
                         // Minimum Windows build gate.
                         if cfg.min_windows_build > 0 {

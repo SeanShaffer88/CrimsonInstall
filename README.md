@@ -102,9 +102,9 @@ not make MSI packages at all.
   chain-1 matching; see Design decisions).
 - No MSI, no enterprise deployment, no languages other than English,
   no component or task system.
-- Young and maintained by one person; its Windows behaviour is
-  field-verified on SEAN's machines (see Status), not by millions of
-  installs like Inno, NSIS, and WiX.
+- Young and little-tested in the real world. Parts of its Windows
+  behaviour are still unverified on a real PC (see Status). Inno,
+  NSIS, and WiX have millions of installs behind them.
 - Windows only, and maintained by one person.
 
 For SEAN's small tools, those losses do not bite. For most other
@@ -113,8 +113,8 @@ installers, they might.
 ## What the installer does
 
 - **Welcome & License:** shows the program name, version, and tagline
-  from `installer.toml`. The license can be opened in the user's text
-  editor or read inside the window.
+  from `installer.toml`. The license can be read inside the window
+  (the **Read License** button).
 - **Options:** install for the current user
   (`%LocalAppData%\Programs\<Prog>`, no admin needed) or for all
   users (`%ProgramFiles%\<Prog>`). A custom folder can be picked.
@@ -218,7 +218,7 @@ installers, they might.
   cross-checked against Python zlib in the tests. The full reasoning
   is in `src/deflate.rs`. The archive format did not change; an
   entry that will not compress is still stored as-is.
-- **Colours:** charcoal `#1A1A1E` background, crimson `#DC2645`
+- **Colours:** charcoal `#1A1A1E` background, crimson `#AC1E36`
   accents. Per-Monitor DPI v2, set in the embedded manifest.
 
 ## Command line
@@ -281,13 +281,10 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.7.0. The real-PC field run is **complete**: actual installs, the
-UAC prompt, shortcut creation, file associations and right-click
-verbs, packed-exe installs, uninstall (including the reboot-scheduled
-self-delete), and the GUI all verified on SEAN's Windows machines —
-see `QUALITY.md` for the row-by-row evidence, and
-[`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md) with its
-automated checker (`scripts/field-verify.ps1`) for the run-sheet that
-was executed. Pack, inspect, strip, extract, and `paf-tree` are
-verified on the build host, including two proof packs in
-`dist/proof/`.
+v0.6.0. How the installer behaves on a real Windows PC — the actual
+install, the UAC prompt, shortcut creation, file associations,
+uninstall — is **Unverified**. See `QUALITY.md`. A field run-sheet
+is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
+with an automated checker (`scripts/field-verify.ps1`). Pack,
+inspect, strip, and extract are verified on the build host,
+including two proof packs in `dist/proof/`.

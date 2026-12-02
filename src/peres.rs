@@ -221,13 +221,48 @@ fn rva_to_off(layout: &PeLayout, rva: u32) -> Option<usize> {
 
 // ------------------------------------------------------- resource tree build
 
+/// Entry order the PE spec requires inside every resource directory:
+/// named (string) entries first, in ordinal (UTF-16 code unit) order,
+/// then ID entries in ascending numeric order.
+fn key_order(a: &ResKey, b: &ResKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (ResKey::Name(x), ResKey::Name(y)) => x.encode_utf16().cmp(y.encode_utf16()),
+        (ResKey::Name(_), ResKey::Id(_)) => Ordering::Less,
+        (ResKey::Id(_), ResKey::Name(_)) => Ordering::Greater,
+        (ResKey::Id(x), ResKey::Id(y)) => x.cmp(y),
+    }
+}
+
+/// A copy of the tree with every directory's entries in `key_order`.
+/// The Windows resource loader binary-searches directory entries, so
+/// an unsorted directory can hide entries that are present: stamping
+/// removed and re-added RT_ICON, the rebuilt root came out
+/// 14, 16, 24, 3, and LoadIconW missed the icon entirely (v0.6.1 fix).
+fn sorted_tree(node: &ResNode) -> ResNode {
+    match node {
+        ResNode::Data(..) => node.clone(),
+        ResNode::Dir(entries) => {
+            let mut children: Vec<(ResKey, ResNode)> = entries
+                .iter()
+                .map(|(k, c)| (k.clone(), sorted_tree(c)))
+                .collect();
+            children.sort_by(|(a, _), (b, _)| key_order(a, b));
+            ResNode::Dir(children)
+        }
+    }
+}
+
 /// Serialize a resource tree rooted at `base_rva` (the section RVA).
 /// Public so tests can synthesize PE fixtures with the same writer.
 /// Deterministic layout: directories in pre-order, then name strings,
 /// then data entries, then data blobs (4-byte aligned). Rebuilding an
 /// unmodified parsed tree yields an equivalent (not necessarily
-/// byte-identical) section; entry order follows the input tree.
+/// byte-identical) section; directory entries are always emitted in
+/// PE-spec order (see `sorted_tree`), whatever the input order was.
 pub fn build_resource_section(root: &ResNode, base_rva: u32) -> Vec<u8> {
+    let sorted = sorted_tree(root);
+    let root = &sorted;
     // Collect directories in pre-order.
     let mut dirs: Vec<&Vec<(ResKey, ResNode)>> = Vec::new();
     fn collect<'a>(node: &'a ResNode, dirs: &mut Vec<&'a Vec<(ResKey, ResNode)>>) {

@@ -4,11 +4,14 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   gate:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -19,7 +22,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
-      - name: Build (release)
-        run: cargo build --release
+      - name: Clippy (windows-gnu)
+        run: cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
       - name: Build (release, windows-gnu)
         run: cargo build --release --target x86_64-pc-windows-gnu
