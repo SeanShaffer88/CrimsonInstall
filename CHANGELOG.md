@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.6.0] - 2026-12-01
+
+Roadmap completion: pack-mode PE resource stamping, a root `LICENSE`,
+and a slim `Uninstall.exe` for packed installs. This closes the last
+known limitations carried since v0.2.0.
+
+- **PE resource stamping in pack mode (new `src/peres.rs`):** `pack`
+  now stamps the project's identity into the stub *before* appending
+  the bundle, with a pure-Rust PE resource editor (no new crates).
+  `RT_VERSION` is always replaced with the same `VS_VERSIONINFO`
+  `build.rs` generates for template mode (FileDescription
+  "<Program> Setup", ProductName, File/ProductVersion from the
+  project version, CompanyName = publisher, OriginalFilename = the
+  packed output's file name). When the manifest sets `icon_file`, the
+  project's `.ico` (resolved relative to the manifest) replaces the
+  stub's `RT_GROUP_ICON` + `RT_ICON` entries at every size the `.ico`
+  provides (image bytes copied as stored — PNG or BMP/DIB, never
+  decoded). All other resources, notably `RT_MANIFEST`, are preserved
+  byte-for-byte; section growth shifts following sections correctly;
+  the PE checksum is zeroed. `icon_file` is no longer template-only.
+- **`inspect` reports the stamped identity:** the VERSIONINFO strings
+  read back from the PE, plus the icon's size list and whether it is a
+  custom (stamped) icon — compared against the running binary's own
+  stub icon (text + `--json`: `version_info`, `icon.custom`,
+  `icon.sizes`). Pack's `--json` gains `stamped` +
+  `stamped_stub_size`.
+- **`strip` semantics, honestly restated:** strip removes the bundle
+  and returns the **stamped** stub (that is the stub the packed file
+  was built from). Stamping is idempotent — strip → pack reproduces
+  the packed file byte-for-byte. The new **`pack --no-stamp`** flag
+  packs the pristine stub, and on that path pack → strip remains an
+  exact byte identity with the original stub.
+- **Slim `Uninstall.exe` for packed installs:** a packed installer now
+  copies only its stub prefix (the stamped stub — everything before
+  the bundle) as `Uninstall.exe`; uninstall reads `install.json` + the
+  registry and never the bundle. Template-mode installs copy the whole
+  file as before, and any failure falls back to a full copy — an
+  install never fails over this.
+- **Root `LICENSE`:** the repo gains a root `LICENSE` file with the
+  identical MIT text as `license.txt`, so GitHub detects the license.
+  Both files stay: `license.txt` is what the template embeds/ships.
+
 ## [0.5.0] - 2026-12-01
 
 Right-click context-menu verbs for file associations.

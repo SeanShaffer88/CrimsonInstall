@@ -22,8 +22,8 @@ the stub; at startup the installer validates the bundle (magic + CRC) and
 uses it, falling back to its embedded project if anything is off. The full
 AI operator contract — manifest schema, verification steps, known
 limitations — is [`docs/AI_PACKAGING.md`](docs/AI_PACKAGING.md), with a
-worked example at `examples/second-project/`. `strip` removes a bundle and
-restores the stub byte-for-byte.
+worked example at `examples/second-project/`. `strip` removes a bundle
+and returns the (stamped, see v0.6.0) stub it was packed from.
 
 **v0.3.0 adds:** optional DEFLATE compression (hand-rolled inflate +
 fixed-Huffman/LZ77 encoder, archive format v2, v1 still readable),
@@ -46,6 +46,15 @@ extra commands ("Edit with …", "Print", …) to an association's ProgId
 verb marked `default = true` becomes the double-click action. Verbs
 are recorded in `install.json` and removed on uninstall with the same
 care rules as associations; the previous default verb is restored.
+
+**v0.6.0 completes the roadmap:** `pack` stamps the project's
+VERSIONINFO (and its `icon_file` icon, when set) into the stub's PE
+resources before appending the bundle, so a packed exe carries the
+project's own identity in Explorer and file Properties;
+`pack --no-stamp` keeps the pristine stub. Packed installs now copy
+only the stub prefix as `Uninstall.exe` (uninstall never reads the
+bundle), and the repo gains a root `LICENSE` (same MIT text as
+`license.txt`) for GitHub license detection.
 
 ## Unsigned by design
 
@@ -132,10 +141,15 @@ A real-shaped example — a tray utility called TrayNote with a helper:
   rolled COM shortcut code + a binary that copies itself as
   `Uninstall.exe` can trip heuristic scanners. The code is all in this
   repo; expect the occasional false positive on unsigned builds.
-- **Stub icon/metadata in pack mode:** a packed exe keeps the **stub's**
-  icon and PE VERSIONINFO. `icon_file` and the generated VERSIONINFO
-  only apply to template-mode builds; per-project icons in pack mode
-  would need PE resource editing (not built).
+- **Stub icon/metadata in pack mode:** since v0.6.0, `pack` **stamps**
+  the project's VERSIONINFO — and its `icon_file` icon, when the
+  manifest sets one — into the stub's PE resources before appending
+  the bundle, so a packed exe shows the project's identity. Two
+  honest edges: `strip` returns the *stamped* stub (stamping is
+  idempotent, so strip → pack reproduces the packed file exactly;
+  use `pack --no-stamp` when you need the pristine stub back
+  byte-for-byte), and the stamped exe's PE checksum is zeroed
+  (the binaries are unsigned; a stale checksum would be worse).
 - **Self-delete happens at reboot:** `Uninstall.exe` cannot delete
   itself while running, so it schedules deletion with
   `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)`. The install folder may
@@ -270,7 +284,7 @@ Every GUI capability is available from the command line:
 | `--help` / `--version` | Usage / version |
 | `pack …` | Packager mode: build a bundled Setup.exe from a stub (see `docs/AI_PACKAGING.md`) |
 | `inspect <exe>` | Report a file's bundle, config, payload listing and SHA-256 |
-| `strip <exe> --out <stub>` | Remove a bundle, restoring the stub byte-for-byte |
+| `strip <exe> --out <stub>` | Remove a bundle, returning the stub it was packed from (stamped, unless packed with `--no-stamp`) |
 | `extract <exe> --to <dir>` | Portable mode: payload files only — no registry, shortcuts or uninstaller |
 | `--extract --to <dir>` | Same portable extraction for the embedded project |
 
@@ -288,7 +302,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `scripts/build-release.ps1` stages `dist/` with the demo (SampleApp)
-installer as `CrimsonInstall-v0.5.0-x64-Setup.exe`, a Portable.zip of the
+installer as `CrimsonInstall-v0.6.0-x64-Setup.exe`, a Portable.zip of the
 template source + demo installer, `SHA256SUMS.txt`, and a program-named
 copy of the demo (`SampleApp-v1.0.0-x64-Setup.exe`) showing the naming
 `pack` produces per project.
@@ -302,7 +316,7 @@ set `exe_name` to it; shortcuts then point at the real program.
 
 ## Status
 
-v0.4.0. Windows runtime behaviour (actual install, UAC prompt, shortcut
+v0.6.0. Windows runtime behaviour (actual install, UAC prompt, shortcut
 creation, file-association registration, uninstall on a real PC) is
 **Unverified** — see `QUALITY.md`;
 a complete field run-sheet is prepared at

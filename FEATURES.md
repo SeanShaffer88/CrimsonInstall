@@ -56,8 +56,18 @@
 - **Packager mode (v0.2.0):** `pack` appends a project's config + payload
   as a CRC-guarded bundle to a prebuilt stub exe — any project packaged
   with one command, no recompile; `inspect` verifies a packed file
-  (config, payload listing, SHA-256); `strip` restores the stub
-  byte-for-byte. AI operator contract in `docs/AI_PACKAGING.md`.
+  (config, payload listing, SHA-256); `strip` returns the stub the file
+  was packed from. AI operator contract in `docs/AI_PACKAGING.md`.
+
+- **Roadmap completion (v0.6.0):** `pack` stamps the project's
+  VERSIONINFO — and its `icon_file` icon, when set — into the stub's PE
+  resources before appending the bundle (pure-Rust resource editor;
+  manifest and all other resources preserved byte-for-byte;
+  `pack --no-stamp` packs the pristine stub instead). `inspect` reads
+  the stamped identity back (version strings, icon sizes, custom-icon
+  flag). Packed installs copy only the stub prefix as `Uninstall.exe`
+  (uninstall never reads the bundle). Root `LICENSE` (identical MIT
+  text as `license.txt`) for GitHub license detection.
 
 - Single-window installer, three views in one window (Welcome & License →
   Installation & Configuration → Progress/Completion), no wizard sidebar.
