@@ -1,0 +1,129 @@
+# CrimsonInstall field verification — post-condition checker.
+#
+# Run on a real Windows PC AFTER manually following docs/FIELD_VERIFICATION.md
+# (install with the GUI in the scope under test). This script checks the
+# post-conditions an install should have produced, then — only with
+# -Uninstall — runs the uninstaller and scans for residue. Every check is
+# logged PASS/FAIL-style to a log file (default: Desktop\crimson-verify.log).
+#
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 `
+#       -Program SampleApp -Scope user [-InstallDir <path>] [-Uninstall]
+#
+# Asset naming and the verify-then-report discipline follow the patterns in
+# SEAN's DevTools library (docs/08-packaging-seanpak.md,
+# docs/09-release-and-verification.md).
+
+param(
+    [Parameter(Mandatory = $true)][string]$Program,
+    [ValidateSet('user', 'system')][string]$Scope = 'user',
+    [string]$InstallDir = '',
+    [switch]$Uninstall,
+    [string]$LogFile = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'crimson-verify.log')
+)
+
+$results = New-Object System.Collections.Generic.List[string]
+function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
+    $line = '{0}  {1}{2}' -f $(if ($Ok) { 'PASS' } else { 'FAIL' }), $Name, $(if ($Detail) { " — $Detail" } else { '' })
+    $results.Add($line)
+    Write-Host $line
+}
+
+if (-not $InstallDir) {
+    $InstallDir = if ($Scope -eq 'user') {
+        Join-Path $env:LOCALAPPDATA "Programs\$Program"
+    } else {
+        Join-Path $env:ProgramFiles $Program
+    }
+}
+
+"=== CrimsonInstall field verification — $Program ($Scope) — $(Get-Date -Format s) ===" |
+    Out-File $LogFile -Encoding utf8
+
+# --- Files ---------------------------------------------------------------
+Check 'install dir exists' (Test-Path $InstallDir) $InstallDir
+$jsonPath = Join-Path $InstallDir 'install.json'
+Check 'install.json exists' (Test-Path $jsonPath)
+$json = $null
+if (Test-Path $jsonPath) {
+    try { $json = Get-Content $jsonPath -Raw | ConvertFrom-Json } catch { }
+    Check 'install.json parses' ($null -ne $json)
+}
+if ($json) {
+    Check 'install.json program matches' ($json.program_name -eq $Program) $json.program_name
+    Check 'install.json scope matches' ($json.scope -eq $Scope) $json.scope
+    foreach ($f in $json.files) {
+        Check "payload file present: $f" (Test-Path (Join-Path $InstallDir $f))
+    }
+}
+Check 'Uninstall.exe present' (Test-Path (Join-Path $InstallDir 'Uninstall.exe'))
+
+# --- Shortcuts -------------------------------------------------------------
+function Test-Shortcut([string]$Path, [string]$Name) {
+    Check "shortcut exists: $Name" (Test-Path $Path) $Path
+    if (Test-Path $Path) {
+        $sh = New-Object -ComObject WScript.Shell
+        $lnk = $sh.CreateShortcut($Path)
+        Check "shortcut target resolves: $Name" (Test-Path $lnk.TargetPath) $lnk.TargetPath
+    }
+}
+$startMenu = if ($Scope -eq 'user') {
+    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+} else {
+    Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+}
+if (-not $json -or $json.start_menu_shortcut) {
+    Test-Shortcut (Join-Path $startMenu "$Program.lnk") 'Start Menu'
+    Test-Shortcut (Join-Path $startMenu "Uninstall $Program.lnk") 'Start Menu uninstall'
+}
+if (-not $json -or $json.desktop_shortcut) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    Test-Shortcut (Join-Path $desktop "$Program.lnk") 'Desktop'
+}
+if ($json -and $json.extra_shortcuts) {
+    foreach ($x in $json.extra_shortcuts) {
+        if ($x.start_menu) { Test-Shortcut (Join-Path $startMenu "$($x.name).lnk") "extra: $($x.name)" }
+    }
+}
+
+# --- Registry ---------------------------------------------------------------
+$root = if ($Scope -eq 'user') { 'HKCU:' } else { 'HKLM:' }
+$uninstKey = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$Program"
+Check 'Apps & Features key exists' (Test-Path $uninstKey)
+if (Test-Path $uninstKey) {
+    $props = Get-ItemProperty $uninstKey
+    Check 'Apps & Features DisplayName' ($props.DisplayName -eq $Program)
+    Check 'UninstallString points at Uninstall.exe' ($props.UninstallString -like '*Uninstall.exe*') $props.UninstallString
+}
+if ($json -and $json.autostart) {
+    $run = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+    Check 'Run autostart value present' ($null -ne $run.$Program) $run.$Program
+}
+
+# --- Uninstall + residual scan ---------------------------------------------
+if ($Uninstall) {
+    $un = Join-Path $InstallDir 'Uninstall.exe'
+    if (Test-Path $un) {
+        Start-Process $un -ArgumentList '--uninstall', '--silent' -Wait
+        Start-Sleep -Seconds 2
+        Check 'install dir removed' (-not (Test-Path $InstallDir)) $InstallDir
+        Check 'Apps & Features key removed' (-not (Test-Path $uninstKey))
+        if (-not $json -or $json.start_menu_shortcut) {
+            Check 'Start Menu shortcut removed' (-not (Test-Path (Join-Path $startMenu "$Program.lnk")))
+        }
+        if ($json -and $json.autostart) {
+            $run = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+            Check 'Run autostart value removed' ($null -eq $run.$Program)
+        }
+        $leftover = Get-ChildItem (Split-Path $InstallDir) -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*$Program*" }
+        Check 'no sibling residue' ($null -eq $leftover)
+        Write-Host 'NOTE: Uninstall.exe schedules its own deletion at reboot (MoveFileEx);'
+        Write-Host '      if the install dir still holds only Uninstall.exe, reboot and re-check.'
+    } else {
+        Check 'uninstaller runnable' $false 'Uninstall.exe missing'
+    }
+}
+
+$results | Out-File $LogFile -Append -Encoding utf8
+"Log written to $LogFile"
