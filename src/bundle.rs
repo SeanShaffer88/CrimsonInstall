@@ -255,6 +255,20 @@ pub fn has_bundle(bytes: &[u8]) -> bool {
     find_bundle(bytes).is_some()
 }
 
+/// The bytes to copy as `Uninstall.exe` for a running installer: when
+/// the running exe is a PACKED installer (valid bundle footer), only
+/// its stub prefix — everything before the bundle, i.e. the (stamped)
+/// stub — is copied; uninstall reads `install.json` + the registry and
+/// never the bundle, so the copy stays small. A template-mode exe (no
+/// bundle) is copied whole. Any footer-parse oddity falls back to the
+/// full bytes: an install must never fail over this.
+pub fn uninstaller_bytes(self_bytes: &[u8]) -> Vec<u8> {
+    match find_bundle(self_bytes) {
+        Some(found) => self_bytes[..found.stub_len].to_vec(),
+        None => self_bytes.to_vec(),
+    }
+}
+
 /// Resolve an appended bundle into (config, payload archive blob,
 /// license text). The returned blob is the whole bundle archive;
 /// extraction skips the `.crimson/` entries.
@@ -272,6 +286,65 @@ pub fn source_from_bytes(bytes: &[u8]) -> Option<(InstallerConfig, Vec<u8>, Opti
     }
     let cfg = parse_config(&cfg_text?).ok()?;
     Some((cfg, found.bundle, license))
+}
+
+/// PE resource stamping options for pack (v0.6.0).
+#[derive(Debug, Clone, Default)]
+pub struct StampOptions {
+    /// Stamp VERSIONINFO (always when enabled). `--no-stamp` disables
+    /// stamping entirely (pristine-stub pack/strip identity).
+    pub enabled: bool,
+    /// Parsed project icon images; `Some` replaces the stub's icon.
+    pub icon: Option<Vec<crate::peres::IcoImage>>,
+}
+
+/// The identity `pack` stamps into the stub, mirroring `build.rs`'s
+/// template-mode VERSIONINFO (see `src/peres.rs`).
+pub fn stamp_identity(
+    cfg: &InstallerConfig,
+    original_filename: &str,
+) -> crate::peres::StampIdentity {
+    crate::peres::StampIdentity {
+        file_description: format!("{} Setup", cfg.program_name),
+        product_name: cfg.program_name.clone(),
+        file_version: cfg.version.clone(),
+        product_version: cfg.version.clone(),
+        company_name: cfg.publisher.clone(),
+        original_filename: original_filename.to_string(),
+    }
+}
+
+/// Stamp a stub's PE resources (VERSIONINFO always, icon when given).
+/// With stamping disabled the stub is returned unchanged.
+pub fn stamp_stub(
+    stub: &[u8],
+    cfg: &InstallerConfig,
+    original_filename: &str,
+    opts: &StampOptions,
+) -> Result<Vec<u8>, String> {
+    if !opts.enabled {
+        return Ok(stub.to_vec());
+    }
+    crate::peres::stamp_pe(
+        stub,
+        &stamp_identity(cfg, original_filename),
+        opts.icon.as_deref(),
+    )
+}
+
+/// Build a packed installer with PE resource stamping applied to the
+/// stub first (the `pack` default). Footer offsets are computed
+/// against the STAMPED stub, so `strip` returns the stamped stub.
+pub fn build_packed_stamped(
+    stub: &[u8],
+    cfg: &InstallerConfig,
+    license: &str,
+    payload_entries: &[(String, Vec<u8>)],
+    original_filename: &str,
+    stamp: &StampOptions,
+) -> Result<Vec<u8>, String> {
+    let stamped = stamp_stub(stub, cfg, original_filename, stamp)?;
+    build_packed(&stamped, cfg, license, payload_entries)
 }
 
 /// Build a packed installer: stub bytes + bundle + footer.
@@ -356,9 +429,11 @@ pub const EXIT_IO: u8 = 4;
 pub fn bundle_usage() -> &'static str {
     "CrimsonInstall packager mode\n\
 Usage:\n\
-  crimsoninstall pack --manifest <installer.toml> --payload <dir> --stub <exe> --out <Setup.exe> [overrides] [--json]\n\
+  crimsoninstall pack --manifest <installer.toml> --payload <dir> --stub <exe> --out <Setup.exe> [overrides] [--no-stamp] [--json]\n\
     overrides: --name X --version Y --exe Z --tagline T --license <file>\n\
                --scope user|system --autostart --no-autostart --tray --minimized\n\
+    by default the stub's PE resources are stamped with the project's\n\
+    VERSIONINFO (and its icon_file icon); --no-stamp packs the pristine stub\n\
   crimsoninstall inspect <Setup.exe> [--json]\n\
   crimsoninstall strip <Setup.exe> --out <stub.exe> [--json]\n\
   crimsoninstall extract <Setup.exe> --to <dir> [--json]   Portable mode: payload only, no install\n\
@@ -396,8 +471,60 @@ fn payload_listing(entries: &[(String, Vec<u8>)]) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// The running binary's own RT_GROUP_ICON blob — the reference for
+/// "is this file's icon the stub default?". `None` when the running
+/// binary is not a PE with a group icon (e.g. a host-built CLI).
+fn self_group_icon() -> Option<Vec<u8>> {
+    let exe = std::env::current_exe().ok()?;
+    let bytes = fs::read(exe).ok()?;
+    crate::peres::resource_summary(&bytes).ok()?.group_icon
+}
+
+/// (summary, custom_icon) for a PE's resources; custom_icon is `None`
+/// when no reference stub icon is available to compare against.
+fn stamped_summary(bytes: &[u8]) -> Option<(crate::peres::ResourceSummary, Option<bool>)> {
+    let summary = crate::peres::resource_summary(bytes).ok()?;
+    if summary.version_strings.is_empty() && summary.group_icon.is_none() {
+        return None;
+    }
+    let custom = match (&summary.group_icon, self_group_icon()) {
+        (Some(g), Some(reference)) => Some(*g != reference),
+        (Some(_), None) => None,
+        (None, _) => Some(false),
+    };
+    Some((summary, custom))
+}
+
+fn version_string<'a>(summary: &'a crate::peres::ResourceSummary, key: &str) -> Option<&'a str> {
+    summary
+        .version_strings
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 fn inspect_report(bytes: &[u8]) -> String {
     let sha = sha256_hex(bytes);
+    let mut stamped = String::new();
+    if let Some((summary, custom)) = stamped_summary(bytes) {
+        if !summary.version_strings.is_empty() {
+            stamped.push_str("version info:\n");
+            for (k, v) in &summary.version_strings {
+                stamped.push_str(&format!("  {k}: {v}\n"));
+            }
+        }
+        let icon_desc = match custom {
+            Some(true) => "custom (stamped)",
+            Some(false) => "stub default",
+            None => "present (no stub reference to compare)",
+        };
+        if summary.group_icon.is_some() {
+            stamped.push_str(&format!(
+                "icon: {icon_desc} (sizes: {})\n",
+                summary.icon_sizes.join(", ")
+            ));
+        }
+    }
     match source_from_bytes(bytes) {
         Some((cfg, blob, _lic)) => {
             let entries = unpack_archive(&blob).unwrap_or_default();
@@ -413,14 +540,57 @@ fn inspect_report(bytes: &[u8]) -> String {
             for (p, n) in &listing {
                 s.push_str(&format!("  {p} ({n} bytes)\n"));
             }
+            s.push_str(&stamped);
             s
         }
-        None => format!("bundle: no\nsha256: {sha}\n"),
+        None => format!("bundle: no\nsha256: {sha}\n{stamped}"),
     }
+}
+
+/// JSON fragment describing the stamped identity: the VERSIONINFO
+/// strings read back from the PE + icon state. Empty when the file is
+/// not a PE with resources.
+fn stamped_json(bytes: &[u8]) -> String {
+    let Some((summary, custom)) = stamped_summary(bytes) else {
+        return String::new();
+    };
+    let fields: Vec<String> = [
+        "FileDescription",
+        "ProductName",
+        "FileVersion",
+        "ProductVersion",
+        "CompanyName",
+        "OriginalFilename",
+    ]
+    .iter()
+    .filter_map(|k| version_string(&summary, k).map(|v| format!("\"{k}\":\"{}\"", json_escape(v))))
+    .collect();
+    let version = if fields.is_empty() {
+        "null".to_string()
+    } else {
+        format!("{{{}}}", fields.join(","))
+    };
+    let sizes: Vec<String> = summary
+        .icon_sizes
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect();
+    let custom_s = match custom {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    format!(
+        ",\"version_info\":{},\"icon\":{{\"custom\":{},\"sizes\":[{}]}}",
+        version,
+        custom_s,
+        sizes.join(",")
+    )
 }
 
 fn inspect_json(bytes: &[u8]) -> String {
     let sha = sha256_hex(bytes);
+    let stamped = stamped_json(bytes);
     match source_from_bytes(bytes) {
         Some((cfg, blob, _lic)) => {
             let entries = unpack_archive(&blob).unwrap_or_default();
@@ -430,20 +600,22 @@ fn inspect_json(bytes: &[u8]) -> String {
                 .map(|(p, n)| format!("{{\"path\":\"{}\",\"size\":{}}}", json_escape(p), n))
                 .collect();
             format!(
-                "{{\"bundle\":true,\"program_name\":\"{}\",\"version\":\"{}\",\"exe_name\":\"{}\",\"compression\":\"{}\",\"crc_ok\":true,\"size\":{},\"sha256\":\"{}\",\"payload\":[{}]}}",
+                "{{\"bundle\":true,\"program_name\":\"{}\",\"version\":\"{}\",\"exe_name\":\"{}\",\"compression\":\"{}\",\"crc_ok\":true,\"size\":{},\"sha256\":\"{}\",\"payload\":[{}]{}}}",
                 json_escape(&cfg.program_name),
                 json_escape(&cfg.version),
                 json_escape(&cfg.exe_name),
                 cfg.compression.as_str(),
                 bytes.len(),
                 sha,
-                files.join(",")
+                files.join(","),
+                stamped
             )
         }
         None => format!(
-            "{{\"bundle\":false,\"size\":{},\"sha256\":\"{}\"}}",
+            "{{\"bundle\":false,\"size\":{},\"sha256\":\"{}\"{}}}",
             bytes.len(),
-            sha
+            sha,
+            stamped
         ),
     }
 }
@@ -605,6 +777,7 @@ fn run_pack(args: &[String]) -> (u8, String) {
     let mut stub_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut json = false;
+    let mut no_stamp = false;
     // Overrides; None = keep the manifest value.
     let mut o_name: Option<String> = None;
     let mut o_version: Option<String> = None;
@@ -666,6 +839,7 @@ fn run_pack(args: &[String]) -> (u8, String) {
             "--no-autostart" => o_autostart = Some(false),
             "--tray" => o_tray = true,
             "--minimized" => o_minimized = true,
+            "--no-stamp" => no_stamp = true,
             "--json" => json = true,
             _ => return (EXIT_USAGE, bundle_usage().to_string()),
         }
@@ -739,7 +913,44 @@ fn run_pack(args: &[String]) -> (u8, String) {
         Ok(e) => e,
         Err(e) => return (EXIT_IO, format!("payload walk: {e}")),
     };
-    let packed = match build_packed(&stub, &cfg, &license, &entries) {
+    // PE resource stamping (v0.6.0): VERSIONINFO always, plus the
+    // project's icon when the manifest sets icon_file (resolved
+    // relative to the manifest, as in template mode). --no-stamp
+    // packs the pristine stub (strip then restores it byte-for-byte).
+    let icon = if !no_stamp && !cfg.icon_file.is_empty() {
+        let icon_path = manifest_path
+            .parent()
+            .map(|d| d.join(&cfg.icon_file))
+            .unwrap_or_else(|| PathBuf::from(&cfg.icon_file));
+        let raw = match fs::read(&icon_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    EXIT_IO,
+                    format!("cannot read icon {}: {e}", icon_path.display()),
+                )
+            }
+        };
+        match crate::peres::parse_ico(&raw) {
+            Ok(images) => Some(images),
+            Err(e) => return (EXIT_IO, format!("icon {}: {e}", icon_path.display())),
+        }
+    } else {
+        None
+    };
+    let stamp = StampOptions {
+        enabled: !no_stamp,
+        icon,
+    };
+    let out_name = Path::new(&out_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Setup.exe".to_string());
+    let stamped_stub_len = match stamp_stub(&stub, &cfg, &out_name, &stamp) {
+        Ok(s) => s.len(),
+        Err(e) => return (EXIT_IO, format!("stamping stub: {e}")),
+    };
+    let packed = match build_packed_stamped(&stub, &cfg, &license, &entries, &out_name, &stamp) {
         Ok(p) => p,
         Err(e) => return (EXIT_IO, e),
     };
@@ -768,6 +979,7 @@ fn run_pack(args: &[String]) -> (u8, String) {
         );
     }
     let sha = sha256_hex(&packed);
+    let stamped_icon = stamp.icon.is_some();
     if json {
         let files: Vec<String> = entries
             .iter()
@@ -776,11 +988,14 @@ fn run_pack(args: &[String]) -> (u8, String) {
         (
             EXIT_OK,
             format!(
-                "{{\"ok\":true,\"out\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"stub_size\":{},\"program_name\":\"{}\",\"version\":\"{}\",\"payload\":[{}]}}",
+                "{{\"ok\":true,\"out\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"stub_size\":{},\"stamped_stub_size\":{},\"stamped\":{{\"version\":{},\"icon\":{}}},\"program_name\":\"{}\",\"version\":\"{}\",\"payload\":[{}]}}",
                 json_escape(&out_path),
                 packed.len(),
                 sha,
                 stub.len(),
+                stamped_stub_len,
+                stamp.enabled,
+                stamped_icon,
                 json_escape(&cfg.program_name),
                 json_escape(&cfg.version),
                 files.join(",")
@@ -790,10 +1005,19 @@ fn run_pack(args: &[String]) -> (u8, String) {
         (
             EXIT_OK,
             format!(
-                "Packed {} {} -> {out_path} ({} bytes, sha256 {sha})",
+                "Packed {} {} -> {out_path} ({} bytes, sha256 {sha}{})",
                 cfg.program_name,
                 cfg.version,
-                packed.len()
+                packed.len(),
+                if stamp.enabled {
+                    if stamped_icon {
+                        ", stamped: version info + project icon"
+                    } else {
+                        ", stamped: version info"
+                    }
+                } else {
+                    ", not stamped (--no-stamp)"
+                }
             ),
         )
     }

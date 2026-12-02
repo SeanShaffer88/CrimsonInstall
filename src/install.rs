@@ -326,10 +326,23 @@ pub fn perform_install_full(
             dir.join("install.json"),
             install_json(cfg, opts, &dir, &rel_files, &assoc_records),
         )?;
-        // The uninstaller is this same binary, copied in as Uninstall.exe.
+        // The uninstaller is this same binary, copied in as
+        // Uninstall.exe. A PACKED installer copies only its stub
+        // prefix (v0.6.0): uninstall reads install.json + the registry
+        // and never the bundle, so the copy omits it. Template-mode
+        // installs (no bundle) copy the whole file, as before; any
+        // read failure falls back to a plain copy — never fail an
+        // install over this.
         let uninst = dir.join("Uninstall.exe");
         if self_exe != uninst && self_exe.exists() {
-            let _ = fs::copy(self_exe, &uninst);
+            match fs::read(self_exe) {
+                Ok(bytes) => {
+                    let _ = fs::write(&uninst, crate::bundle::uninstaller_bytes(&bytes));
+                }
+                Err(_) => {
+                    let _ = fs::copy(self_exe, &uninst);
+                }
+            }
         }
         // Registry writes (Apps & Features + file associations) go
         // through the store; shortcuts / Run entry stay in platform.

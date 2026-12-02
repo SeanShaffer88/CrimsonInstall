@@ -12,6 +12,7 @@ pub mod cli;
 pub mod config;
 pub mod deflate;
 pub mod install;
+pub mod peres;
 #[cfg(windows)]
 pub mod win;
 
