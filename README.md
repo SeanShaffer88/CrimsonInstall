@@ -101,7 +101,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `scripts/build-release.ps1` stages `dist/` with the demo (SampleApp)
-installer as `CrimsonInstall-v0.1.0-x64-Setup.exe`, a Portable.zip of the
+installer as `CrimsonInstall-v0.1.1-x64-Setup.exe`, a Portable.zip of the
 template source + demo installer, and `SHA256SUMS.txt`.
 
 ## Sample payload honesty note
@@ -113,5 +113,5 @@ set `exe_name` to it; shortcuts then point at the real program.
 
 ## Status
 
-v0.1.0. Windows runtime behaviour (actual install, UAC prompt, shortcut
+v0.1.1. Windows runtime behaviour (actual install, UAC prompt, shortcut
 creation, uninstall on a real PC) is **Unverified** — see `QUALITY.md`.
