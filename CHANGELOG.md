@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.4.0] - 2026-12-01
+
+File associations — this closes the v0.3.0 "planned, not built" item
+(PARITY row 9b).
+
+- **`[[file_association]]` sections in `installer.toml`** (repeated,
+  mirroring `[[extra_shortcut]]`): `extension` (required; normalized
+  to lowercase with leading dot, validated), `prog_id` (default
+  `<Program>.<CapitalizedExt>`, sanitized to `[A-Za-z0-9._-]`),
+  `description` (default "<Program> File"), `target` (default the
+  program's `exe_name`; must name a payload file — checked at pack
+  time and at install-plan time), `icon` (default `"<target>,0"`),
+  `command_args` (default `"%1"`).
+- **Registration:** scope-aware `Software\Classes` writes (HKCU for
+  per-user installs, HKLM for system) — extension default → ProgId,
+  `OpenWithProgids` listing, ProgId description / DefaultIcon /
+  `shell\open\command`; `SHChangeNotify(SHCNE_ASSOCCHANGED)` after
+  registration and removal. Everything flows through the install plan
+  as data (plan JSON gains an `associations` list) and the session log.
+  **Honest limit:** on Windows 10/11 the default handler is governed
+  by the hash-protected `UserChoice` key, which cannot be set
+  programmatically — the registration lists the program in Open With
+  everywhere and makes it the default where Windows honours legacy
+  defaults; an existing `UserChoice` wins. No UserChoice hash hacks.
+- **install.json + uninstall:** each association records
+  `previous_default` and `created_progid`. Uninstall removes the
+  OpenWithProgids value, removes the ProgId tree only when we created
+  it or its content still matches what we wrote, and restores the
+  previous default only while the current value is still ours —
+  anything another program claimed since install is left alone and
+  logged. Upgrades carry the ORIGINAL pre-first-install
+  `previous_default` forward. The uninstall confirmation (GUI +
+  `--uninstall --dry-run`) lists associations to remove/restore.
+- **GUI:** the Configuration view shows a static "Will associate:
+  .ext" line when the project declares associations (no new
+  checkboxes — associations are config-declared, always applied).
+- **Internals:** registry access now flows through a `RegistryStore`
+  trait (real registry on Windows, in-memory model in host tests), so
+  association capture/removal is fully host-tested; the field
+  run-sheet gains an association run and `field-verify.ps1` optional
+  association checks.
+
 ## [0.3.0] - 2026-12-01
 
 SEAN's suggestion batch, by his headings:

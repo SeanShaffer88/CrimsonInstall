@@ -12,10 +12,24 @@ use std::path::{Path, PathBuf};
 /// exe/name/desktop/start_menu tuples).
 type ExtraShortcut = (String, String, bool, bool);
 
-fn parse_toml_full(text: &str) -> (BTreeMap<String, String>, Vec<ExtraShortcut>) {
+/// Raw `[[file_association]]` fields:
+/// (extension, prog_id, description, target, icon, command_args);
+/// empty string = unset (defaults are resolved in src/config.rs via
+/// the library's `FileAssociation::resolve`).
+type FileAssociation = (String, String, String, String, String, String);
+
+fn parse_toml_full(
+    text: &str,
+) -> (
+    BTreeMap<String, String>,
+    Vec<ExtraShortcut>,
+    Vec<FileAssociation>,
+) {
     let mut map = BTreeMap::new();
     let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut in_extra = false;
+    let mut in_assoc = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -24,10 +38,18 @@ fn parse_toml_full(text: &str) -> (BTreeMap<String, String>, Vec<ExtraShortcut>)
         if line == "[[extra_shortcut]]" {
             extras.push(BTreeMap::new());
             in_extra = true;
+            in_assoc = false;
+            continue;
+        }
+        if line == "[[file_association]]" {
+            assocs.push(BTreeMap::new());
+            in_assoc = true;
+            in_extra = false;
             continue;
         }
         if line.starts_with('[') {
             in_extra = false;
+            in_assoc = false;
             continue;
         }
         if let Some(eq) = line.find('=') {
@@ -40,6 +62,10 @@ fn parse_toml_full(text: &str) -> (BTreeMap<String, String>, Vec<ExtraShortcut>)
             };
             if in_extra {
                 if let Some(m) = extras.last_mut() {
+                    m.insert(key, value);
+                }
+            } else if in_assoc {
+                if let Some(m) = assocs.last_mut() {
                     m.insert(key, value);
                 }
             } else {
@@ -63,7 +89,37 @@ fn parse_toml_full(text: &str) -> (BTreeMap<String, String>, Vec<ExtraShortcut>)
             ))
         })
         .collect();
-    (map, tuples)
+    // Validate extensions the same way the library parser does
+    // (normalize + reject bad/duplicate), failing the build loudly —
+    // template mode never runs parse_config for its own config.
+    let mut seen_exts: Vec<String> = Vec::new();
+    let assoc_tuples = assocs
+        .iter()
+        .map(|m| {
+            let get = |k: &str| m.get(k).cloned().unwrap_or_default();
+            let ext_raw = get("extension");
+            let body = ext_raw.trim().trim_start_matches('.').to_ascii_lowercase();
+            assert!(
+                !body.is_empty() && body.chars().all(|c| c.is_ascii_alphanumeric()),
+                "installer.toml: bad file_association extension: {ext_raw:?}"
+            );
+            let ext = format!(".{body}");
+            assert!(
+                !seen_exts.contains(&ext),
+                "installer.toml: duplicate file_association extension: {ext}"
+            );
+            seen_exts.push(ext);
+            (
+                ext_raw,
+                get("prog_id"),
+                get("description"),
+                get("target"),
+                get("icon"),
+                get("command_args"),
+            )
+        })
+        .collect();
+    (map, tuples, assoc_tuples)
 }
 
 fn rust_str(s: &str) -> String {
@@ -112,7 +168,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let toml_text = fs::read_to_string(root.join("installer.toml")).unwrap_or_default();
-    let (cfg, extra_shortcuts) = parse_toml_full(&toml_text);
+    let (cfg, extra_shortcuts, file_associations) = parse_toml_full(&toml_text);
     let get = |k: &str, d: &str| cfg.get(k).cloned().unwrap_or_else(|| d.to_string());
     let get_bool = |k: &str| cfg.get(k).map(|v| v == "true").unwrap_or(false);
     let get_bool_d = |k: &str, d: bool| cfg.get(k).map(|v| v == "true").unwrap_or(d);
@@ -223,6 +279,24 @@ fn main() {
     generated.push_str(&format!(
         "pub const EXTRA_SHORTCUTS: &[(&str, &str, bool, bool)] = &[{}];\n",
         extras_lit.join(", ")
+    ));
+    let assocs_lit: Vec<String> = file_associations
+        .iter()
+        .map(|(e, p, d, t, i, a)| {
+            format!(
+                "({}, {}, {}, {}, {}, {})",
+                rust_str(e),
+                rust_str(p),
+                rust_str(d),
+                rust_str(t),
+                rust_str(i),
+                rust_str(a)
+            )
+        })
+        .collect();
+    generated.push_str(&format!(
+        "pub const FILE_ASSOCIATIONS: &[(&str, &str, &str, &str, &str, &str)] = &[{}];\n",
+        assocs_lit.join(", ")
     ));
     if !get("icon_file", "").is_empty() {
         println!("cargo:rerun-if-changed={}", get("icon_file", ""));

@@ -25,3 +25,15 @@ min_windows_build = 0
 # success_message = ""
 # failure_message = ""
 compression = "store"
+# File associations (v0.4.0) — repeated sections, all optional per entry
+# except extension. Registration is scope-aware (HKCU/HKLM
+# Software\Classes); the previous handler is recorded in install.json
+# and restored on uninstall. Note: Windows 10/11's UserChoice still
+# governs the default handler and cannot be set programmatically.
+# [[file_association]]
+# extension = ".smp"            # normalized: lowercase, leading dot
+# prog_id = "SampleApp.Smp"     # default: <Program>.<CapitalizedExt>
+# description = "SampleApp File"  # default: "<Program> File"
+# target = "SampleApp.bat"      # default: exe_name; must be in payload
+# icon = "SampleApp.bat,0"      # default: "<target>,0"
+# command_args = "\"%1\""       # default: "\"%1\""

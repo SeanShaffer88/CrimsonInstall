@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.3.0
+# QUALITY.md — CrimsonInstall v0.4.0
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -21,8 +21,10 @@ Unverified; nothing here inflates past the evidence.
 | Collision + disk space | Verified (host) | `classify_target` Fresh/Ours/Foreign tests; foreign target refuses without force and proceeds with it; `space_ok`/`required_space` tested with injected free-space values, and a zero-free-space install is refused |
 | Progress reporting | Verified (host) | Callback test asserts per-file "N of M" descriptions and a final 100% |
 | Uninstall plan | Verified (host) | Plan rebuilt from `install.json` lists files, shortcut names and the Run entry; will/won't-remove text renders; uninstall removes the payload files |
+| File associations (config, plan, capture/removal logic) | Verified (host) | Parser tests (defaults, normalization, duplicate/invalid rejection, serializer round-trip); plan tests assert the five `Software\Classes` writes per association under HKCU and HKLM with resolved icon/command; install/uninstall post-conditions run against an in-memory `RegistryStore` model: previous default captured in `install.json` and restored, ProgId tree removed when created-by-us, changed pre-existing ProgId kept, third-party-claimed default left alone, upgrade carries the original previous default; pack rejects an association target missing from the payload (library + CLI), and a packed project installs its associations identically |
+| File associations on a real PC (registration, Open With listing, Explorer refresh, restore) | Unverified | Registry writes go through the same plan/store path as the Apps & Features entry, but no association has been registered on a real Windows PC yet; the field run-sheet gains Run 5 for exactly this. Note the documented platform limit: Windows 10/11's hash-protected `UserChoice` governs the default handler and cannot be set programmatically — registration + Open With listing is what the installer controls |
 | Packed exe on Windows | Unverified | A packed installer's GUI/install run on a real PC has not been observed |
-| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally for v0.3.0, all green |
+| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally for v0.4.0, all green |
 | Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` present with icon + manifest + VERSIONINFO whose strings match `installer.toml` (checked in the gate) |
 | GUI rendering on a real PC | Partially Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01: window, charcoal background, crimson Continue button and all View 1 text render on his Windows PC — with the defect that every text label sat on a white rectangular box (wrong-HDC bug in the colour handlers, fixed in v0.1.1). The v0.1.1 fix itself is Unverified until SEAN runs it. All v0.3.0 GUI additions (license view, warning view, Cancel, result buttons) are likewise Unverified on a real PC |
 | Actual install / shortcuts / Run key / Apps & Features on a real PC | Unverified | Code paths compile and are unit-isolated, but COM shortcut creation and registry writes have not run on SEAN's PC. **A complete field run-sheet is prepared** — `docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1` — and this row stays Unverified until it is run and its results table filled in |
@@ -36,8 +38,10 @@ Unverified; nothing here inflates past the evidence.
   and the `Uninstall.exe` copy inside a packed install carries the
   bundle, so it is as large as the whole Setup.exe (uninstall does not
   depend on the bundle; it reads `install.json` / the registry).
-- File associations / extra registered files are **planned, not built**
-  (see `docs/AI_PACKAGING.md`).
+- File associations cannot override a user's `UserChoice` default
+  handler on Windows 10/11 (hash-protected by design; no workaround
+  attempted) — the program is registered and listed in Open With, and
+  becomes the default only where Windows honours legacy defaults.
 - Sample payload is a `.bat` demo, by design (see README).
 - Cancel is checked between files, not mid-file; template-scale
   payloads extract near-instantly per file.

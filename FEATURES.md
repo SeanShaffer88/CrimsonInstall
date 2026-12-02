@@ -1,5 +1,21 @@
 # Features
 
+- **File associations (v0.4.0):** `[[file_association]]` sections in
+  `installer.toml` (extension, ProgId, description, target, icon,
+  open-command args — with derived defaults) register the program
+  under `Software\Classes` in the install scope's root (HKCU/HKLM):
+  extension default → ProgId, `OpenWithProgids` (Open With listing),
+  ProgId description / `DefaultIcon` / `shell\open\command`, plus
+  `SHChangeNotify` so Explorer refreshes immediately. The previous
+  handler is recorded in `install.json` (`previous_default`,
+  `created_progid`) and uninstall restores it — removing only what is
+  still ours and leaving anything another program claimed since.
+  Upgrades keep the original pre-first-install handler. Honest limit:
+  Windows 10/11's hash-protected `UserChoice` still governs the
+  default handler and cannot be set programmatically (no hash hacks
+  attempted). The Options view shows a "Will associate: …" line; the
+  uninstall confirmation lists associations to remove/restore.
+
 - **v0.3.0:** optional DEFLATE compression (hand-rolled inflate +
   fixed-Huffman/LZ77 encoder; archive format v2 with per-entry
   stored/deflated flag, v1 archives still unpack; bundle format v2,

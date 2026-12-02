@@ -34,6 +34,12 @@ executables), PE VERSIONINFO from the project config, a portable
 `extract` mode, and a prepared field-verification run-sheet
 ([`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)).
 
+**v0.4.0 adds file associations:** `[[file_association]]` sections in
+`installer.toml` register the program for its file types under
+`Software\Classes` (HKCU per-user / HKLM system), record the previous
+handler in `install.json`, and uninstall restores it — see the
+UserChoice note under Gotchas for the honest Windows limit.
+
 ## Unsigned by design
 
 CrimsonInstall's output is **unsigned** — SEAN's standing rule is no code
@@ -131,6 +137,16 @@ A real-shaped example — a tray utility called TrayNote with a helper:
 - **Cancel rolls back only this run's files:** cancelling mid-extract
   removes the files extracted in that run; files from a previous install
   of the same program are left alone.
+- **File associations vs. UserChoice (Windows 10/11):** the *default*
+  handler for an extension is governed by the user's `UserChoice`
+  registry key, which is hash-protected and **cannot** be set
+  programmatically — CrimsonInstall does not attempt UserChoice hash
+  hacks. The `Software\Classes` registration makes the program the
+  default where Windows still honours legacy defaults and lists it in
+  **Open With** everywhere; if a `UserChoice` already exists for the
+  extension, it wins, and the user picks the new handler once via
+  *Open with → Choose another app → Always*. That is a Windows rule,
+  not an installer defect.
 
 ## Reuse in 3 steps
 
@@ -177,6 +193,17 @@ same operations install two different projects from two different configs.
   recorded in `install.json` inside the install folder, and an Apps &
   Features entry (HKCU or HKLM, matching scope) whose uninstaller is the
   installer binary itself in `--uninstall` mode.
+- **File associations (v0.4.0):** each `[[file_association]]` section
+  registers an extension under `Software\Classes` in the scope's root:
+  the extension's default value points at a ProgId with a description,
+  a `DefaultIcon`, and a `shell\open\command`; an `OpenWithProgids`
+  entry lists the program in **Open With**. `install.json` records the
+  handler that was there before (`previous_default`) and whether the
+  ProgId key was created by us; uninstall removes the Open With entry,
+  removes the ProgId only when it is still ours, and restores the
+  previous handler — anything another program claimed in the meantime
+  is left alone. The Options view shows a "Will associate: …" line
+  when a project declares associations.
 - **Elevation:** choosing system scope without admin rights relaunches the
   installer elevated (`ShellExecuteW` "runas") with the chosen options
   serialized as CLI arguments — the argument round-trip is lossless and
@@ -244,7 +271,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `scripts/build-release.ps1` stages `dist/` with the demo (SampleApp)
-installer as `CrimsonInstall-v0.3.0-x64-Setup.exe`, a Portable.zip of the
+installer as `CrimsonInstall-v0.4.0-x64-Setup.exe`, a Portable.zip of the
 template source + demo installer, `SHA256SUMS.txt`, and a program-named
 copy of the demo (`SampleApp-v1.0.0-x64-Setup.exe`) showing the naming
 `pack` produces per project.
@@ -258,8 +285,9 @@ set `exe_name` to it; shortcuts then point at the real program.
 
 ## Status
 
-v0.3.0. Windows runtime behaviour (actual install, UAC prompt, shortcut
-creation, uninstall on a real PC) is **Unverified** — see `QUALITY.md`;
+v0.4.0. Windows runtime behaviour (actual install, UAC prompt, shortcut
+creation, file-association registration, uninstall on a real PC) is
+**Unverified** — see `QUALITY.md`;
 a complete field run-sheet is prepared at
 [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md) with an
 automated post-condition checker (`scripts/field-verify.ps1`).
