@@ -83,3 +83,22 @@ file-association / `Software\Classes` / OpenWithProgids / UserChoice
 material — none present (docs/contracts library, no code), so the
 feature is hand-rolled on the existing in-repo patterns; nothing to
 credit beyond the standing packaging/verification patterns above.
+
+## v0.5.0 context verbs → implementation
+
+| Spec item | State | Where |
+|---|---|---|
+| `[[context_verb]]` sections (extension/name/label/target/icon/command_args/default, derived defaults, resolved after all associations regardless of file order, undeclared-extension error) | Implemented | `src/lib.rs` (`ContextVerb::resolve`, `parse_config`), `build.rs` (template mode), `src/bundle.rs` (serializer round-trip) |
+| Verb-id rules: sanitized `[A-Za-z0-9_-]`, `open` reserved, case-insensitive uniqueness per ProgId, at most one default per ProgId | Implemented — parser + build.rs reject violations | `src/lib.rs`, `build.rs`, `tests/v05_tests.rs` |
+| Scope-aware registration: `ProgId\shell\<name>` label + `Icon`, `shell\<name>\command`; default verb sets the ProgId `shell` default value | Implemented — flows through the install plan as data (`associations[].verbs` + registry writes, plan JSON included); SHChangeNotify as for associations | `src/lib.rs` (`association_plans`, `association_registry_writes`), `src/install.rs` |
+| install.json `associations[].verbs[]` (name, created, was_default) + `previous_shell_default`; careful uninstall (verbs first; removed while their command still matches what we wrote, changed ones left + logged; previous shell default restored only while still ours); upgrade carry-forward of the original previous_shell_default | Implemented — pure logic over the `RegistryStore` trait, in-memory model drives host tests | `src/lib.rs` (`capture_association_records`, `remove_associations`), `src/install.rs`, `tests/v05_tests.rs` |
+| Uninstall confirmation lists verbs + default-verb restore (GUI text + `--uninstall --dry-run` text/JSON) | Implemented | `src/lib.rs` (`uninstall_plan_text` / `uninstall_plan_json`) |
+| Verb target existence validated against the payload at pack time and plan time | Implemented | `src/lib.rs` (`validate_association_targets`), `src/bundle.rs` (`build_packed`), plan builder |
+| GUI: static "Right-click: …" line on the Configuration view (buttons shift down when shown), no new checkboxes | Implemented | `src/main.rs` gui (View 2) |
+| Field verification for verbs | Prepared — run-sheet Run 5 extended + optional `field-verify.ps1` verb checks driven by `install.json`; runtime stays Unverified | `docs/FIELD_VERIFICATION.md`, `scripts/field-verify.ps1` |
+
+DevTools check for v0.5.0: searched the local DevTools clone for
+context-menu / verb / `shell\` registration material — none present
+(docs/contracts library, no code), so the feature is hand-rolled on
+the v0.4.0 in-repo patterns; nothing to credit beyond the standing
+packaging/verification patterns above.

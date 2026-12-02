@@ -88,7 +88,7 @@ then uninstall as in Run 2.
    changes nothing. (CLI equivalent: `--install` errors unless
    `--force` is passed.)
 
-## Run 5 — file associations (either account; needs a project that declares them)
+## Run 5 — file associations + context verbs (either account; needs a project that declares them)
 
 The SampleApp demo declares no associations, so use a packed project
 with at least one `[[file_association]]` (or add one to a test
@@ -110,12 +110,28 @@ handler first (Settings → Apps → Default apps), if any.
    the extension, it still wins (hash-protected — the installer cannot
    and does not override it); where no UserChoice exists, the file
    opens with the newly installed program.
-3. Uninstall (Run 2 flow; the confirmation lists the association and
-   the handler that will be restored).
+3. Context verbs (only when the project declares `[[context_verb]]`):
+   View 2 showed a "Right-click: …" line before Install. Right-click a
+   file with the extension.
+   **Expected:** the context menu shows the verb's label (on Windows
+   11 it may sit under "Show more options"). Choosing it launches the
+   verb's target with the file — verify via the target's behaviour
+   (e.g. the editor opens the file; for a `.bat` target, its output).
+   If the project declares a `default = true` verb, double-clicking
+   the file runs that verb instead of Open (subject to the same
+   UserChoice honesty note as step 2). `install.json` has a `verbs[]`
+   entry per verb plus the `previous_shell_default` that was there
+   before (or null).
+4. Uninstall (Run 2 flow; the confirmation lists the association, the
+   verbs, and the handler/default verb that will be restored).
    **Expected:** the script's post-uninstall association checks pass —
    the OpenWithProgids entry is gone, the ProgId key is gone (it was
-   created by the install), and the extension's default is back to the
-   `previous_default` recorded in step 1 (or absent when it was null).
+   created by the install), the extension's default is back to the
+   `previous_default` recorded in step 1 (or absent when it was null),
+   and — when the ProgId survived because it pre-existed — each verb
+   key is gone and the ProgId's shell default is back to the recorded
+   `previous_shell_default`. Right-clicking the file no longer shows
+   the verb.
 
 ## Results table (fill in per run)
 

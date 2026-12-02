@@ -1,6 +1,6 @@
 # AI Packaging Contract — CrimsonInstall Packager Mode
 
-**Schema version: v0.4.0** (bundle format version 2; version 1 bundles
+**Schema version: v0.5.0** (bundle format version 2; version 1 bundles
 remain readable). This document is the exact contract for an AI operator
 packaging any of SEAN's Windows projects with CrimsonInstall. Follow it
 literally; report results in the terms it defines.
@@ -118,6 +118,46 @@ it the default where Windows honours legacy defaults; an existing
 `UserChoice` wins. CrimsonInstall does not attempt UserChoice hash
 hacks.
 
+Context verbs — repeated sections, since v0.5.0. A verb attaches a
+right-click menu entry to the ProgId of an already-declared
+`[[file_association]]` (sections are resolved after all associations,
+so file order does not matter; a verb naming an undeclared extension
+is a config error):
+
+```toml
+[[context_verb]]
+extension = ".sax"            # required; must match a declared
+                              # [[file_association]] extension
+name = "edit"                 # required verb id, [A-Za-z0-9_-];
+                              # unique per ProgId (case-insensitive);
+                              # "open" is RESERVED (the association's
+                              # own verb) and is a config error
+label = "Edit with SecondApp" # optional menu text, stored verbatim
+                              # ("&" marks the accelerator key);
+                              # default "Open with <Program>"
+target = "SecondApp.bat"      # optional; payload-relative; default =
+                              # the association's target. MUST exist
+                              # in the payload — pack refuses otherwise
+icon = "SecondApp.bat,0"      # optional; default "<target>,0"; the
+                              # file part is expanded to its absolute
+                              # install path at install time
+command_args = "--edit \"%1\""  # optional; default "\"%1\""; the verb
+                              # command is "<abs target>" + command_args
+default = false               # optional; true makes this verb the
+                              # ProgId's default (double-click) verb.
+                              # At most ONE default per ProgId
+```
+
+Registration writes `ProgId\shell\<name>` (default value = label,
+plus an `Icon` value) and `ProgId\shell\<name>\command` under the
+association's scope root; a default verb also sets the ProgId
+`shell` key's default value to the verb name. `install.json` records
+each verb (`created`, `was_default`) and the ProgId's
+`previous_shell_default`; uninstall removes verbs whose command is
+still what was written, leaves changed ones alone, and restores the
+previous default verb only while the current shell default is still
+ours.
+
 ## The one command
 
 ```sh
@@ -212,7 +252,7 @@ The repo carries a complete second project at `examples/second-project/`
 crimsoninstall pack \
   --manifest examples/second-project/installer.toml \
   --payload  examples/second-project/payload \
-  --stub     dist/CrimsonInstall-v0.4.0-x64-Setup.exe \
+  --stub     dist/CrimsonInstall-v0.5.0-x64-Setup.exe \
   --out      SecondApp-v2.5-x64-Setup.exe --json
 crimsoninstall inspect SecondApp-v2.5-x64-Setup.exe --json
 ```
