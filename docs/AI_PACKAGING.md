@@ -1,6 +1,6 @@
 # AI Packaging Contract — CrimsonInstall Packager Mode
 
-**Schema version: v0.3.0** (bundle format version 2; version 1 bundles
+**Schema version: v0.4.0** (bundle format version 2; version 1 bundles
 remain readable). This document is the exact contract for an AI operator
 packaging any of SEAN's Windows projects with CrimsonInstall. Follow it
 literally; report results in the terms it defines.
@@ -78,10 +78,45 @@ Extras receive shortcuts only (the primary `exe_name` stays the Launch
 target), are recorded in `install.json` under `extra_shortcuts`, and
 their shortcuts are removed on uninstall.
 
-**Planned, not built:** file associations and extra registered files
-(per SEAN's direction these come later). Do not emit manifest keys for
-them; the parser ignores unknown keys today, and a future schema version
-will define them.
+File associations — repeated sections (same repeated-section syntax,
+**not** TOML array-of-tables), since v0.4.0:
+
+```toml
+[[file_association]]
+extension = ".sax"            # required; normalized to lowercase with
+                              # leading dot; body must be alphanumeric
+prog_id = "SecondApp.Sax"     # optional; default <Program>.<Capitalized
+                              # extension>, sanitized to [A-Za-z0-9._-]
+description = "SecondApp Document"  # optional; default "<Program> File"
+target = "SecondApp.bat"      # optional; payload-relative file that
+                              # opens the document; default = exe_name.
+                              # MUST exist in the payload — pack refuses
+                              # the project otherwise
+icon = "SecondApp.bat,0"      # optional; default "<target>,0"; the file
+                              # part is expanded to its absolute install
+                              # path at install time
+command_args = "\"%1\""       # optional; default "\"%1\""; the open
+                              # command is "<abs target>" + command_args
+```
+
+Registration is scope-aware: per-user installs write under
+`HKCU\Software\Classes`, system installs under
+`HKLM\Software\Classes` (extension default → ProgId, an
+`OpenWithProgids` entry, and the ProgId's description / `DefaultIcon` /
+`shell\open\command`). Associations are always applied when declared
+(there is no checkbox). `install.json` records each association's
+`previous_default` and `created_progid`; uninstall removes the Open
+With entry, removes the ProgId only while it is still ours, and
+restores the previous handler only while the current default is still
+ours — upgrades keep the original pre-first-install handler.
+
+**Honest Windows limit (state this when reporting):** on Windows
+10/11 the *default* handler is governed by the user's hash-protected
+`UserChoice` key, which cannot be set programmatically. This
+registration lists the program in **Open With** everywhere and makes
+it the default where Windows honours legacy defaults; an existing
+`UserChoice` wins. CrimsonInstall does not attempt UserChoice hash
+hacks.
 
 ## The one command
 
@@ -177,7 +212,7 @@ The repo carries a complete second project at `examples/second-project/`
 crimsoninstall pack \
   --manifest examples/second-project/installer.toml \
   --payload  examples/second-project/payload \
-  --stub     dist/CrimsonInstall-v0.3.0-x64-Setup.exe \
+  --stub     dist/CrimsonInstall-v0.4.0-x64-Setup.exe \
   --out      SecondApp-v2.5-x64-Setup.exe --json
 crimsoninstall inspect SecondApp-v2.5-x64-Setup.exe --json
 ```

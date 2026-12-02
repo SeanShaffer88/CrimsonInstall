@@ -88,6 +88,35 @@ then uninstall as in Run 2.
    changes nothing. (CLI equivalent: `--install` errors unless
    `--force` is passed.)
 
+## Run 5 — file associations (either account; needs a project that declares them)
+
+The SampleApp demo declares no associations, so use a packed project
+with at least one `[[file_association]]` (or add one to a test
+project's manifest and pack it). Note the extension's current default
+handler first (Settings → Apps → Default apps), if any.
+
+1. Install the project (either scope).
+   **Expected:** View 2 shows a "Will associate: .ext" line before you
+   click Install. After install, the script's association checks pass:
+   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope <scope>`
+   — extension key's default value is the project's ProgId,
+   `OpenWithProgids` lists the ProgId, the ProgId key carries the
+   description, `DefaultIcon`, and a `shell\open\command` pointing at
+   the installed target; `install.json` has an `associations[]` entry
+   whose `previous_default` matches the handler noted above (or null).
+2. Right-click a file with that extension → **Open with**.
+   **Expected:** the program is listed. Double-click behaviour depends
+   on Windows, honestly: if a `UserChoice` default already existed for
+   the extension, it still wins (hash-protected — the installer cannot
+   and does not override it); where no UserChoice exists, the file
+   opens with the newly installed program.
+3. Uninstall (Run 2 flow; the confirmation lists the association and
+   the handler that will be restored).
+   **Expected:** the script's post-uninstall association checks pass —
+   the OpenWithProgids entry is gone, the ProgId key is gone (it was
+   created by the install), and the extension's default is back to the
+   `previous_default` recorded in step 1 (or absent when it was null).
+
 ## Results table (fill in per run)
 
 | Date | Windows build | Installer version | Run | Result | Notes |
@@ -96,6 +125,7 @@ then uninstall as in Run 2.
 | | | | 2 — uninstall | | |
 | | | | 3 — system install | | |
 | | | | 4 — cancel + collision | | |
+| | | | 5 — file associations | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.

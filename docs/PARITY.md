@@ -43,7 +43,7 @@ borderless) is justified in the README, as the brief allowed.
 | 7. Post-install actions | Implemented — Launch now / Open install folder / View log; failure view View log + Copy log path | GUI View 3 |
 | 8. License viewer | Implemented — Read here swaps to a read-only in-window view with Back; editor link kept | GUI View 1 / license view |
 | 9. Richer installer.toml | Implemented — `install_dir_name`, `default_*`, `min_windows_build` (GetVersionExW check), `success_message` / `failure_message`; parser + serializer + schema doc updated | `src/lib.rs`, `src/bundle.rs`, `build.rs` |
-| 9b. File associations / extra registered files | **Deferred (doc only)** — noted as planned, not built, per SEAN's "later" | `docs/AI_PACKAGING.md` |
+| 9b. File associations / extra registered files | **Implemented in v0.4.0** — see the v0.4.0 section below | `src/lib.rs`, `src/install.rs`, `src/win.rs`, `tests/v04_tests.rs` |
 | 10. Multiple executables | Implemented — `[[extra_shortcut]]` repeated-section syntax (chosen over full array-of-tables); extras get shortcuts only, recorded in `install.json`, removed on uninstall; parse/plan/uninstall tests | `src/lib.rs`, `src/install.rs` |
 | 11. Optional compression | Implemented — hand-rolled inflate + fixed-Huffman LZ77 encoder; archive v2 per-entry flag; v1 compat fixture test; Python-zlib fixtures embedded with provenance; Rust→Python direction checked in the gate; bundle format v2 accepts v1 | `src/deflate.rs`, `src/lib.rs`, `src/bundle.rs`, `tests/deflate_tests.rs` |
 | 12. Collision + disk space | Implemented — `classify_target` (Fresh/Ours/Foreign), GUI warning view, CLI `--force`; `GetDiskFreeSpaceExW`, required = total × 1.1, pure `space_ok` tested with injected values | `src/lib.rs`, `src/install.rs`, `src/win.rs`, GUI |
@@ -63,3 +63,23 @@ are hand-rolled as briefed. Patterns that WERE followed and credited:
 asset naming + verify discipline and the `extract` command precedent
 (`docs/08-packaging-seanpak.md`), release verification discipline
 (`docs/09-release-and-verification.md`).
+
+## v0.4.0 file associations → implementation
+
+| Spec item | State | Where |
+|---|---|---|
+| `[[file_association]]` sections (extension/prog_id/description/target/icon/command_args, derived defaults, extension normalization + validation, duplicate rejection) | Implemented | `src/lib.rs` (`FileAssociation::resolve`, `parse_config`), `build.rs` (template mode), `src/bundle.rs` (serializer round-trip) |
+| Scope-aware `Software\Classes` registration (HKCU user / HKLM system): ext default → ProgId, OpenWithProgids, ProgId description / DefaultIcon / shell\open\command | Implemented — flows through the install plan as data (`associations` list + registry writes, plan JSON included) | `src/lib.rs` (`association_plans`, `association_registry_writes`), `src/install.rs` |
+| Honest UserChoice limit (no hash hacks) | Documented in code + README Gotchas + FEATURES + AI_PACKAGING | `src/lib.rs` doc comment, `README.md`, `docs/AI_PACKAGING.md` |
+| SHChangeNotify(SHCNE_ASSOCCHANGED) after registration + removal | Implemented | `src/win.rs` (`assoc_changed`), `src/install.rs` platform |
+| install.json `associations[]` (previous_default, created_progid); careful uninstall (OpenWithProgids always removed; ProgId tree only when created-by-us or content unchanged; previous default restored only while still ours); upgrade carry-forward of the original previous_default | Implemented — pure logic over a `RegistryStore` trait; Windows impl in `src/win.rs`, in-memory model drives host tests | `src/lib.rs` (`capture_association_records`, `remove_associations`), `src/install.rs`, `tests/v04_tests.rs` |
+| Uninstall confirmation lists associations (GUI text + `--uninstall --dry-run` text/JSON) | Implemented | `src/lib.rs` (`uninstall_plan_text` / `uninstall_plan_json`) |
+| Target existence validated against the payload at pack time and plan time | Implemented | `src/lib.rs` (`validate_association_targets`), `src/bundle.rs` (`build_packed`), plan builder |
+| GUI: static "Will associate: …" line on the Configuration view, no new checkboxes | Implemented | `src/main.rs` gui (View 2) |
+| Field verification for associations | Prepared — run-sheet Run 5 + optional `field-verify.ps1` checks driven by `install.json`; runtime stays Unverified | `docs/FIELD_VERIFICATION.md`, `scripts/field-verify.ps1` |
+
+DevTools check for v0.4.0: searched the local DevTools clone for
+file-association / `Software\Classes` / OpenWithProgids / UserChoice
+material — none present (docs/contracts library, no code), so the
+feature is hand-rolled on the existing in-repo patterns; nothing to
+credit beyond the standing packaging/verification patterns above.
