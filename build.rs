@@ -18,18 +18,27 @@ type ExtraShortcut = (String, String, bool, bool);
 /// the library's `FileAssociation::resolve`).
 type FileAssociation = (String, String, String, String, String, String);
 
+/// Raw `[[context_verb]]` fields:
+/// (extension, name, label, target, icon, command_args, default);
+/// empty string = unset (defaults are resolved in src/config.rs via
+/// the library's `ContextVerb::resolve`).
+type ContextVerb = (String, String, String, String, String, String, bool);
+
 fn parse_toml_full(
     text: &str,
 ) -> (
     BTreeMap<String, String>,
     Vec<ExtraShortcut>,
     Vec<FileAssociation>,
+    Vec<ContextVerb>,
 ) {
     let mut map = BTreeMap::new();
     let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
     let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut verbs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut in_extra = false;
     let mut in_assoc = false;
+    let mut in_verb = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -39,17 +48,27 @@ fn parse_toml_full(
             extras.push(BTreeMap::new());
             in_extra = true;
             in_assoc = false;
+            in_verb = false;
             continue;
         }
         if line == "[[file_association]]" {
             assocs.push(BTreeMap::new());
             in_assoc = true;
             in_extra = false;
+            in_verb = false;
+            continue;
+        }
+        if line == "[[context_verb]]" {
+            verbs.push(BTreeMap::new());
+            in_verb = true;
+            in_extra = false;
+            in_assoc = false;
             continue;
         }
         if line.starts_with('[') {
             in_extra = false;
             in_assoc = false;
+            in_verb = false;
             continue;
         }
         if let Some(eq) = line.find('=') {
@@ -66,6 +85,10 @@ fn parse_toml_full(
                 }
             } else if in_assoc {
                 if let Some(m) = assocs.last_mut() {
+                    m.insert(key, value);
+                }
+            } else if in_verb {
+                if let Some(m) = verbs.last_mut() {
                     m.insert(key, value);
                 }
             } else {
@@ -119,7 +142,68 @@ fn parse_toml_full(
             )
         })
         .collect();
-    (map, tuples, assoc_tuples)
+    // Validate verbs the same way the library parser does (extension
+    // must name a declared association, name sanitized + never the
+    // reserved "open", no duplicate verb ids or two defaults for one
+    // extension), failing the build loudly.
+    let mut seen_verbs: Vec<(String, String)> = Vec::new();
+    let mut seen_defaults: Vec<String> = Vec::new();
+    let verb_tuples = verbs
+        .iter()
+        .map(|m| {
+            let get = |k: &str| m.get(k).cloned().unwrap_or_default();
+            let ext_raw = get("extension");
+            let body = ext_raw.trim().trim_start_matches('.').to_ascii_lowercase();
+            assert!(
+                !body.is_empty() && body.chars().all(|c| c.is_ascii_alphanumeric()),
+                "installer.toml: bad context_verb extension: {ext_raw:?}"
+            );
+            let ext = format!(".{body}");
+            assert!(
+                seen_exts.contains(&ext),
+                "installer.toml: context_verb extension {ext} has no matching [[file_association]]"
+            );
+            let name_raw = get("name");
+            let name: String = name_raw
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .collect();
+            assert!(
+                !name.is_empty(),
+                "installer.toml: bad context_verb name: {name_raw:?}"
+            );
+            assert!(
+                !name.eq_ignore_ascii_case("open"),
+                "installer.toml: context_verb name \"open\" is reserved"
+            );
+            assert!(
+                !seen_verbs
+                    .iter()
+                    .any(|(e, n)| e == &ext && n.eq_ignore_ascii_case(&name)),
+                "installer.toml: duplicate context_verb name {name:?} for extension {ext}"
+            );
+            seen_verbs.push((ext.clone(), name));
+            let is_default = get("default") == "true";
+            if is_default {
+                assert!(
+                    !seen_defaults.contains(&ext),
+                    "installer.toml: more than one default context_verb for extension {ext}"
+                );
+                seen_defaults.push(ext);
+            }
+            (
+                ext_raw,
+                name_raw,
+                get("label"),
+                get("target"),
+                get("icon"),
+                get("command_args"),
+                is_default,
+            )
+        })
+        .collect();
+    (map, tuples, assoc_tuples, verb_tuples)
 }
 
 fn rust_str(s: &str) -> String {
@@ -168,7 +252,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let toml_text = fs::read_to_string(root.join("installer.toml")).unwrap_or_default();
-    let (cfg, extra_shortcuts, file_associations) = parse_toml_full(&toml_text);
+    let (cfg, extra_shortcuts, file_associations, context_verbs) = parse_toml_full(&toml_text);
     let get = |k: &str, d: &str| cfg.get(k).cloned().unwrap_or_else(|| d.to_string());
     let get_bool = |k: &str| cfg.get(k).map(|v| v == "true").unwrap_or(false);
     let get_bool_d = |k: &str, d: bool| cfg.get(k).map(|v| v == "true").unwrap_or(d);
@@ -297,6 +381,25 @@ fn main() {
     generated.push_str(&format!(
         "pub const FILE_ASSOCIATIONS: &[(&str, &str, &str, &str, &str, &str)] = &[{}];\n",
         assocs_lit.join(", ")
+    ));
+    let verbs_lit: Vec<String> = context_verbs
+        .iter()
+        .map(|(e, n, l, t, i, a, d)| {
+            format!(
+                "({}, {}, {}, {}, {}, {}, {})",
+                rust_str(e),
+                rust_str(n),
+                rust_str(l),
+                rust_str(t),
+                rust_str(i),
+                rust_str(a),
+                d
+            )
+        })
+        .collect();
+    generated.push_str(&format!(
+        "pub const CONTEXT_VERBS: &[(&str, &str, &str, &str, &str, &str, bool)] = &[{}];\n",
+        verbs_lit.join(", ")
     ));
     if !get("icon_file", "").is_empty() {
         println!("cargo:rerun-if-changed={}", get("icon_file", ""));

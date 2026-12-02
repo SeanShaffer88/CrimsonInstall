@@ -37,3 +37,13 @@ compression = "store"
 # target = "SampleApp.bat"      # default: exe_name; must be in payload
 # icon = "SampleApp.bat,0"      # default: "<target>,0"
 # command_args = "\"%1\""       # default: "\"%1\""
+# Context verbs (v0.5.0) — right-click menu entries on the ProgId of
+# a declared [[file_association]] above (extension must match one).
+# [[context_verb]]
+# extension = ".smp"            # required; a declared association's ext
+# name = "edit"                 # required verb id [A-Za-z0-9_-]; "open" is reserved
+# label = "Edit with SampleApp" # default: "Open with <Program>"; & = accelerator
+# target = "SampleApp.bat"      # default: the association's target; must be in payload
+# icon = "SampleApp.bat,0"      # default: "<target>,0"
+# command_args = "--edit \"%1\""  # default: "\"%1\""
+# default = false               # true = double-click runs this verb (max one per ProgId)

@@ -1,5 +1,22 @@
 # Features
 
+- **Context verbs (v0.5.0):** `[[context_verb]]` sections in
+  `installer.toml` attach right-click menu verbs to a declared
+  `[[file_association]]`'s ProgId, under the same scope root:
+  `ProgId\shell\<name>` (menu label + `Icon` value) and
+  `shell\<name>\command`. Verb ids are `[A-Za-z0-9_-]`, unique per
+  ProgId (case-insensitive); `open` is reserved. `label` defaults to
+  "Open with <Program>", `target` to the association's target, and a
+  verb marked `default = true` (at most one per ProgId) becomes the
+  double-click action. Everything flows through the install plan as
+  data (plan JSON associations gain `verbs`) and the session log.
+  `install.json` records each verb (`created`, `was_default`) plus the
+  ProgId's `previous_shell_default`; uninstall removes verbs whose
+  command is still ours, leaves changed ones in place, and restores
+  the previous default verb. The Options view shows a "Right-click: …"
+  line; the uninstall confirmation lists verbs to remove and the
+  default-verb restore.
+
 - **File associations (v0.4.0):** `[[file_association]]` sections in
   `installer.toml` (extension, ProgId, description, target, icon,
   open-command args — with derived defaults) register the program

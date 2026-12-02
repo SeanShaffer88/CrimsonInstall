@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.5.0] - 2026-12-01
+
+Right-click context-menu verbs for file associations.
+
+- **`[[context_verb]]` sections in `installer.toml`** (repeated,
+  mirroring `[[file_association]]`; resolved after all associations,
+  so section order in the file does not matter): `extension`
+  (required; must name a declared `[[file_association]]`), `name`
+  (required verb id, `[A-Za-z0-9_-]`; **`open` is reserved** — it is
+  the association's own verb), `label` (menu text, stored verbatim —
+  `&` is the accelerator marker; default "Open with <Program>"),
+  `target` (default the association's target; must name a payload
+  file — checked at pack time and at install-plan time), `icon`
+  (default `"<target>,0"`), `command_args` (default `"%1%"`),
+  `default` (bool; at most one per ProgId). Verb ids are unique per
+  ProgId, case-insensitively; violations are clear config errors in
+  the library parser, in `build.rs` (template mode) and at pack time.
+- **Registration:** scope-aware, same root as the association —
+  `ProgId\shell\<name>` default value = label, `Icon` value,
+  `shell\<name>\command` = `"<abs target>" + command_args`. A
+  `default = true` verb also sets the ProgId `shell` key's default
+  value, so double-click runs it instead of `open`. Everything flows
+  through the install plan as data (plan JSON associations gain a
+  `verbs` list) and the session log; `SHChangeNotify` fires as for
+  associations.
+- **install.json + uninstall:** each association record gains
+  `verbs[]` (`name`, `created`, `was_default`) and
+  `previous_shell_default`. Uninstall removes verbs first: a verb
+  tree is removed while its current command still matches what we
+  wrote; a verb a third party changed is left alone and logged. When
+  the removed verb was the default, the previous shell default is
+  restored (or our value deleted when there was none) — only while
+  the current shell default is still our verb's name. Upgrades carry
+  the original `previous_shell_default` forward, never our own verb.
+  The v0.4.0 association removal (ProgId tree, previous handler)
+  runs afterwards, unchanged. The uninstall confirmation (GUI +
+  `--uninstall --dry-run` text/JSON) lists verbs to remove and the
+  default-verb restore.
+- **GUI:** the Configuration view gains a static "Right-click:
+  <Label> (.ext)" line when verbs are declared (no new checkboxes);
+  the Back/Install buttons shift down to make room.
+- **Internals:** the in-memory `RegistryStore` model now reports a
+  key as existing when it only has subkeys/values below it, matching
+  the real registry (verb keys are usually parents of their
+  `command` subkey). Field run-sheet Run 5 gains verb checks;
+  `field-verify.ps1` gains optional verb checks driven by
+  `install.json`.
+
 ## [0.4.0] - 2026-12-01
 
 File associations — this closes the v0.3.0 "planned, not built" item

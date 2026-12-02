@@ -40,6 +40,13 @@ executables), PE VERSIONINFO from the project config, a portable
 handler in `install.json`, and uninstall restores it — see the
 UserChoice note under Gotchas for the honest Windows limit.
 
+**v0.5.0 adds right-click verbs:** `[[context_verb]]` sections attach
+extra commands ("Edit with …", "Print", …) to an association's ProgId
+— `shell\<verb>` label + icon + command under the same scope root. A
+verb marked `default = true` becomes the double-click action. Verbs
+are recorded in `install.json` and removed on uninstall with the same
+care rules as associations; the previous default verb is restored.
+
 ## Unsigned by design
 
 CrimsonInstall's output is **unsigned** — SEAN's standing rule is no code
@@ -204,6 +211,16 @@ same operations install two different projects from two different configs.
   previous handler — anything another program claimed in the meantime
   is left alone. The Options view shows a "Will associate: …" line
   when a project declares associations.
+- **Context verbs (v0.5.0):** each `[[context_verb]]` section adds a
+  right-click menu entry to an association's ProgId:
+  `shell\<name>` carries the menu label and an `Icon`, and
+  `shell\<name>\command` the command line (`"<abs target>"` + args).
+  `default = true` makes the verb the ProgId's double-click action
+  (the `shell` key's default value). `install.json` records each verb
+  (`created`, `was_default`) and the ProgId's previous shell default;
+  uninstall removes each verb whose command is still what we wrote,
+  leaves changed ones alone, and restores the previous default verb.
+  The Options view adds a "Right-click: …" line when verbs exist.
 - **Elevation:** choosing system scope without admin rights relaunches the
   installer elevated (`ShellExecuteW` "runas") with the chosen options
   serialized as CLI arguments — the argument round-trip is lossless and
@@ -271,7 +288,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `scripts/build-release.ps1` stages `dist/` with the demo (SampleApp)
-installer as `CrimsonInstall-v0.4.0-x64-Setup.exe`, a Portable.zip of the
+installer as `CrimsonInstall-v0.5.0-x64-Setup.exe`, a Portable.zip of the
 template source + demo installer, `SHA256SUMS.txt`, and a program-named
 copy of the demo (`SampleApp-v1.0.0-x64-Setup.exe`) showing the naming
 `pack` produces per project.
