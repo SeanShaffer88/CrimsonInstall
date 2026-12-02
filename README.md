@@ -234,7 +234,7 @@ Everything the window can do can be done from the command line:
 | `inspect <exe>` | Report a file's bundle, config, payload list, and SHA-256 |
 | `strip <exe> --out <stub>` | Remove a bundle, returning the stub it was packed from |
 | `extract <exe> --to <dir>` | Write payload files only — no registry, shortcuts, or uninstaller |
-| `paf-tree …` | Generate a PortableApps.com Format directory tree for the official PA.c Installer (see `docs/AI_PACKAGING.md`) |
+| `paf-tree …` | Generate a PortableApps.com Format directory tree; `--invoke-installer` hands it to the official PA.c Installer and reports the `.paf.exe` (see `docs/AI_PACKAGING.md`) |
 
 Running `Uninstall.exe` with no arguments asks for confirmation,
 lists what will and will not be removed, then uninstalls.

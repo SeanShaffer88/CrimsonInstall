@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- **`paf-tree --invoke-installer <PortableApps.comInstaller.exe>`:**
+  after generating the PAF tree, the official PortableApps.com
+  Installer is run on it right away (it receives the tree directory as
+  its only argument) and the command reports the `*.paf.exe` files it
+  produced next to the tree — only ones new since the invocation, since
+  the installer owns its output naming. A failing installer is an io
+  error (exit 4); the generated tree stays valid on disk. The worked
+  example (`examples/second-project/`) now carries a `[paf]` section
+  (category, description, homepage, the four `[License]` flags) and its
+  header comment shows the `paf-tree` command.
+
 - **PortableApps.com Format tree mode (`paf-tree`, new `src/paf.rs`):**
   a new subcommand turns `installer.toml` + a payload folder into a
   PortableApps.com Format directory tree (`App\AppInfo\appinfo.ini`,
