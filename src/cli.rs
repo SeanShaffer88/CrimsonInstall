@@ -12,6 +12,7 @@ pub enum Action {
     Uninstall,
     Clean,
     Extract,
+    Verify,
     Help,
     Version,
 }
@@ -31,8 +32,11 @@ pub struct Cli {
     pub log_path: Option<PathBuf>,
     /// --extract target directory.
     pub extract_to: Option<PathBuf>,
+    /// --log-to-install-dir: also write the session log into the
+    /// install folder (install.log) after a successful install.
+    pub log_to_install_dir: bool,
     /// Which option flags were explicitly present (so config defaults
-    /// can seed the rest): scope/desktop/start-menu/autostart/tray/min.
+    /// can seed the rest): scope/desktop/start-menu/associate/autostart/tray/min.
     pub touched: std::collections::BTreeSet<&'static str>,
 }
 
@@ -49,6 +53,7 @@ impl Default for Cli {
             force: false,
             log_path: None,
             extract_to: None,
+            log_to_install_dir: false,
             touched: std::collections::BTreeSet::new(),
         }
     }
@@ -62,17 +67,21 @@ Usage:\n\
   installer.exe --uninstall          Remove the installed program\n\
   installer.exe --clean              Remove program files, shortcuts, registry and data\n\
   installer.exe --extract --to <dir> Portable mode: unpack the payload only (no registry/shortcuts/uninstaller)\n\
+  installer.exe --verify [--dir <path>]  Check an installed program against its install.json (files, registry, shortcuts)\n\
   installer.exe pack|inspect|strip|extract   Packager mode (see docs/AI_PACKAGING.md)\n\
   installer.exe paf-tree   PortableApps.com Format tree mode (see docs/AI_PACKAGING.md)\n\
+  installer.exe hash <file>...   SHA-256 sums in SHA256SUMS format\n\
 Options:\n\
   --scope user|system     Install scope (default from installer.toml)\n\
   --dir <path>            Custom install directory\n\
   --desktop / --no-desktop       Create (or not) a Desktop shortcut\n\
   --start-menu / --no-start-menu Create (or not) a Start Menu shortcut\n\
+  --associate / --no-associate  Register (or not) the declared file associations\n\
   --autostart             Start the program at Windows login\n\
   --tray                  Record 'run in system tray' in install.json\n\
   --minimized             Record 'start minimized to tray' in install.json\n\
   --launch                Launch the program after install\n\
+  --log-to-install-dir    Also write the session log into the install folder\n\
   --force                 Install over an existing folder that is not ours\n\
   --log <path>            Write the session log here (default: temp folder)\n\
   --to <dir>              Target directory for --extract\n\
@@ -94,6 +103,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--uninstall" => cli.action = Action::Uninstall,
             "--clean" => cli.action = Action::Clean,
             "--extract" => cli.action = Action::Extract,
+            "--verify" => cli.action = Action::Verify,
             "--help" | "-h" | "/?" => cli.action = Action::Help,
             "--version" | "-V" => cli.action = Action::Version,
             "--silent" => cli.silent = true,
@@ -104,6 +114,15 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--debug" => cli.verbose = cli.verbose.max(2),
             "--trace" => cli.verbose = cli.verbose.max(3),
             "--launch" => cli.launch = true,
+            "--log-to-install-dir" => cli.log_to_install_dir = true,
+            "--associate" => {
+                cli.options.associate_files = true;
+                cli.touched.insert("associate");
+            }
+            "--no-associate" => {
+                cli.options.associate_files = false;
+                cli.touched.insert("associate");
+            }
             "--desktop" => {
                 cli.options.desktop_shortcut = true;
                 cli.touched.insert("desktop");
@@ -218,4 +237,55 @@ pub fn options_to_param_string(opts: &InstallOptions) -> String {
         .map(|a| quote_arg(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `hash <file>... [--json]` — SHA-256 sums in SHA256SUMS format
+/// (`<hex>  <path>`), or a JSON object. A missing/unreadable file is
+/// an I/O error naming the file.
+pub fn run_hash_cli(args: &[String]) -> (u8, String) {
+    use crate::bundle::{sha256_hex, EXIT_IO, EXIT_OK, EXIT_USAGE};
+    use std::fs;
+
+    let mut files: Vec<String> = Vec::new();
+    let mut json = false;
+    for a in args {
+        if a == "--json" {
+            json = true;
+        } else if a.starts_with("--") {
+            return (EXIT_USAGE, format!("hash: unknown option {a}"));
+        } else {
+            files.push(a.clone());
+        }
+    }
+    if files.is_empty() {
+        return (EXIT_USAGE, "hash: no input files".to_string());
+    }
+    let mut sums: Vec<(String, String)> = Vec::new();
+    for f in &files {
+        match fs::read(f) {
+            Ok(bytes) => sums.push((sha256_hex(&bytes), f.clone())),
+            Err(e) => return (EXIT_IO, format!("cannot read {f}: {e}")),
+        }
+    }
+    if json {
+        let mut out = String::from("{\"ok\":true,\"files\":[");
+        for (i, (sum, path)) in sums.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"path\":\"{}\",\"sha256\":\"{}\"}}",
+                crate::json_escape(path),
+                sum
+            ));
+        }
+        out.push_str("]}\n");
+        (EXIT_OK, out)
+    } else {
+        let mut out = String::new();
+        for (sum, path) in &sums {
+            out.push_str(&format!("{sum}  {path}\n"));
+        }
+        (EXIT_OK, out)
+    }
 }

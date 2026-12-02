@@ -58,6 +58,12 @@ pub struct PafOptions {
     /// `[Control] Start` value, relative to the app folder; default
     /// `App\<base_app_name>\<exe_name>`.
     pub start: String,
+    /// Executable the official installer's `[CheckRunning]` section
+    /// should close before installing, relative to the package root
+    /// (e.g. `App\Name\tool.exe`); empty = no installer.ini emitted.
+    pub close_exe: String,
+    /// Friendly name for that executable (`CloseName=`); empty = omitted.
+    pub close_name: String,
 }
 
 /// Derive the 4-part numeric `PackageVersion` from a project version:
@@ -140,6 +146,8 @@ impl PafOptions {
             commercial_use: false,
             package_version,
             start: format!("App\\{}\\{}", cfg.program_name, cfg.exe_name),
+            close_exe: String::new(),
+            close_name: String::new(),
         })
     }
 }
@@ -230,6 +238,12 @@ pub fn parse_paf_section(manifest_text: &str, cfg: &InstallerConfig) -> Result<P
     if let Some(v) = get("start") {
         paf.start = v.clone();
     }
+    if let Some(v) = get("close_exe") {
+        paf.close_exe = v.clone();
+    }
+    if let Some(v) = get("close_name") {
+        paf.close_name = v.clone();
+    }
     for k in map.keys() {
         if ![
             "name",
@@ -245,6 +259,8 @@ pub fn parse_paf_section(manifest_text: &str, cfg: &InstallerConfig) -> Result<P
             "commercial_use",
             "package_version",
             "start",
+            "close_exe",
+            "close_name",
         ]
         .contains(&k.as_str())
         {
@@ -300,6 +316,52 @@ pub fn appinfo_ini(cfg: &InstallerConfig, paf: &PafOptions) -> String {
     lines.join("\r\n")
 }
 
+/// Generate the optional `installer.ini` the official installer reads
+/// (CRLF). Only emitted when `[paf] close_exe` is set, and omitted when
+/// it names the same executable as `Start` — the installer already
+/// checks that one. Returns `None` when there is nothing to write.
+pub fn installer_ini(paf: &PafOptions) -> Option<String> {
+    let close = paf.close_exe.trim();
+    if close.is_empty() || close == paf.start.trim() {
+        return None;
+    }
+    let mut lines = vec!["[CheckRunning]".to_string(), format!("CloseEXE={}", close)];
+    if !paf.close_name.is_empty() {
+        lines.push(format!("CloseName={}", paf.close_name));
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// PNG magic: an `.ico` frame starting with these bytes is stored
+/// as-is; anything else is a BMP/DIB frame and is skipped (the PA.c
+/// Platform renders PNG frames directly, BMP frames stay in the .ico).
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Extract the PNG frames of a parsed `.ico` as `(name, bytes)` pairs
+/// named `appicon_<width>.png` (width 0 = 256, per the ICO directory
+/// convention). BMP frames are skipped; frames of equal width keep the
+/// first one.
+pub fn png_frames_from_ico(images: &[crate::peres::IcoImage]) -> Vec<(String, Vec<u8>)> {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for img in images {
+        if !img.data.starts_with(&PNG_MAGIC) {
+            continue;
+        }
+        let w = if img.width == 0 {
+            256
+        } else {
+            img.width as u32
+        };
+        if seen.contains(&w) {
+            continue;
+        }
+        seen.push(w);
+        out.push((format!("appicon_{w}.png"), img.data.clone()));
+    }
+    out
+}
+
 /// Generate the root `help.html` the PortableApps.com Installer expects
 /// to find in the app folder. Minimal on purpose.
 pub fn help_html(cfg: &InstallerConfig, paf: &PafOptions) -> String {
@@ -336,6 +398,8 @@ pub struct PafTreeReport {
 /// <out>/
 ///   App/AppInfo/appinfo.ini
 ///   App/AppInfo/appicon.ico        (when the manifest sets icon_file)
+///   App/AppInfo/appicon_<w>.png    (PNG frames of that icon)
+///   App/AppInfo/installer.ini      (when [paf] close_exe is set)
 ///   App/AppInfo/License.txt        (when the manifest's license file exists)
 ///   App/<base_app_name>/...        (the payload)
 ///   Data/                          (empty; the app's settings dir)
@@ -386,9 +450,18 @@ pub fn write_paf_tree(
     if let Some(icon) = icon_path {
         let raw =
             fs::read(icon).map_err(|e| format!("cannot read icon {}: {e}", icon.display()))?;
-        crate::peres::parse_ico(&raw).map_err(|e| format!("icon {}: {e}", icon.display()))?;
+        let images =
+            crate::peres::parse_ico(&raw).map_err(|e| format!("icon {}: {e}", icon.display()))?;
         let dest = app_info.join("appicon.ico");
         fs::write(&dest, &raw).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        for (name, data) in png_frames_from_ico(&images) {
+            let dest = app_info.join(&name);
+            fs::write(&dest, data).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        }
+    }
+    if let Some(ini) = installer_ini(paf) {
+        let dest = app_info.join("installer.ini");
+        fs::write(&dest, ini).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
     }
     if let Some(license) = license_path {
         if let Ok(text) = fs::read_to_string(license) {
@@ -439,7 +512,9 @@ Usage:\n\
     builds <out>_<PackageVersion>.paf.exe from the command line.\n\
     The [paf] section of installer.toml carries name, appid, base_app_name,\n\
     category, description, homepage, language, shareable, open_source,\n\
-    freeware, commercial_use, package_version, start.\n\
+    freeware, commercial_use, package_version, start, close_exe, close_name\n\
+    (close_exe = executable the official installer should close before\n\
+    installing, package-root-relative; emitted as installer.ini).\n\
     options: --name X --version Y --exe Z --appid A --category C --description D\n\
              --homepage U --language L --package-version X.Y.Z.W\n\
              --invoke-installer <PortableApps.comInstaller.exe>\n\

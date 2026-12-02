@@ -34,7 +34,11 @@ What each version added is in `CHANGELOG.md`. In short: v0.3.0 added
 optional DEFLATE compression, cancellable installs, and a portable
 `extract` mode; v0.4.0 added file associations; v0.5.0 added
 right-click menu verbs; v0.6.0 made `pack` stamp the project's name,
-version, and icon into the packed exe.
+version, and icon into the packed exe; v0.7.0 added a built-in
+`--verify` check, version awareness with a downgrade guard, an
+"Associate file types" opt-out, `hash`, `--log-to-install-dir`, and
+long-path warnings; `paf-tree` now emits PNG icon frames and an
+optional `installer.ini`.
 
 ## Unsigned
 
@@ -114,12 +118,14 @@ installers, they might.
 - **Options:** install for the current user
   (`%LocalAppData%\Programs\<Prog>`, no admin needed) or for all
   users (`%ProgramFiles%\<Prog>`). A custom folder can be picked.
-  Checkboxes cover Desktop and Start Menu shortcuts, plus any
-  per-project options the config enables (start at login, run in
-  tray, start minimized). If the target folder holds another
-  program's files, the installer stops and asks first. Before
-  extracting, it checks free disk space and, if the config sets one,
-  the minimum Windows build.
+  Checkboxes cover Desktop and Start Menu shortcuts, file-type
+  association (when the project declares any), plus any per-project
+  options the config enables (start at login, run in tray, start
+  minimized). If the target folder holds another program's files,
+  the installer stops and asks first; reinstalling the same version
+  is an upgrade, and a downgrade needs `--force`. Before extracting,
+  it checks free disk space and, if the config sets one, the minimum
+  Windows build.
 - **Progress:** files extract on a background thread with a progress
   bar; the window stays responsive. Cancel stops the install and
   removes the files this run already wrote.
@@ -142,9 +148,14 @@ installers, they might.
 - **Elevation:** if the user picks all-users install without admin
   rights, the installer relaunches itself elevated with the chosen
   options passed as command-line arguments.
-- **Logging:** a session log goes to `%TEMP%\<Prog>-install.log`. It
+- **Logging:** a session log goes to `%TEMP%\<Prog>-install.log` (or
+  into the install folder itself with `--log-to-install-dir`). It
   lists file names and sizes only, never file contents. There is no
   telemetry and no network use.
+- **Verify (`--verify`):** re-checks an install against its
+  `install.json` — every payload file present with matching CRC, the
+  uninstaller in place, the uninstall/Run registry entries, and the
+  shortcuts. Exit code 0 when everything passes.
 
 ## Gotchas
 
@@ -220,14 +231,17 @@ Everything the window can do can be done from the command line:
 | `--dir <path>` | Custom install directory |
 | `--desktop` / `--no-desktop` | Desktop shortcut on/off |
 | `--start-menu` / `--no-start-menu` | Start Menu shortcut on/off |
+| `--associate` / `--no-associate` | Register (or not) the declared file associations |
 | `--autostart` | Start at Windows login (HKCU Run) |
 | `--tray` / `--minimized` | Record tray choices in `install.json` |
 | `--launch` | Launch the program after install |
 | `--silent` | No prompts or windows |
 | `--json` | Machine-readable result |
 | `--dry-run` | Print the plan; change nothing |
-| `--force` | Install into a non-empty folder that is not ours |
+| `--verify [--dir <path>]` | Check an installed program against its `install.json` (files + CRC, registry, shortcuts) |
+| `--force` | Install into a non-empty folder that is not ours; also allows a deliberate downgrade |
 | `--log <path>` | Session log path (default `%TEMP%\<Prog>-install.log`) |
+| `--log-to-install-dir` | Also write the session log into the install folder (`install.log`) |
 | `--verbose` / `--debug` / `--trace` | Logging verbosity |
 | `--help` / `--version` | Usage / version |
 | `pack …` | Build a bundled Setup.exe from a stub (see `docs/AI_PACKAGING.md`) |
@@ -235,6 +249,7 @@ Everything the window can do can be done from the command line:
 | `strip <exe> --out <stub>` | Remove a bundle, returning the stub it was packed from |
 | `extract <exe> --to <dir>` | Write payload files only — no registry, shortcuts, or uninstaller |
 | `paf-tree …` | Generate a PortableApps.com Format directory tree; `--invoke-installer` hands it to the official PA.c Installer and reports the `.paf.exe` (see `docs/AI_PACKAGING.md`) |
+| `hash <file>… [--json]` | SHA-256 sums for arbitrary files, SHA256SUMS format (`<hex>  <path>`) |
 
 Running `Uninstall.exe` with no arguments asks for confirmation,
 lists what will and will not be removed, then uninstalls.

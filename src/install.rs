@@ -3,9 +3,9 @@
 
 use crate::{
     build_install_plan, build_uninstall_plan, capture_association_records, classify_target,
-    install_json, parse_install_json, remove_associations, space_ok, synth_association_records,
-    unpack_archive, AssociationRecord, InstallPlan, InstallerConfig, RegistryStore, Scope,
-    TargetState, UninstallPlan,
+    compare_versions, install_json, long_path_warnings, parse_install_json, remove_associations,
+    space_ok, synth_association_records, unpack_archive, AssociationRecord, InstallPlan,
+    InstallerConfig, RegistryStore, Scope, TargetState, UninstallPlan,
 };
 use std::fs;
 use std::io;
@@ -18,6 +18,9 @@ pub struct InstallOptions {
     pub custom_dir: Option<PathBuf>,
     pub desktop_shortcut: bool,
     pub start_menu_shortcut: bool,
+    /// Register the config's file associations (master switch; the
+    /// per-type registration itself stays config-declared).
+    pub associate_files: bool,
     pub autostart: bool,
     pub run_in_tray: bool,
     pub start_minimized: bool,
@@ -30,6 +33,7 @@ impl Default for InstallOptions {
             custom_dir: None,
             desktop_shortcut: true,
             start_menu_shortcut: true,
+            associate_files: true,
             autostart: false,
             run_in_tray: false,
             start_minimized: false,
@@ -45,6 +49,7 @@ impl InstallOptions {
             custom_dir: None,
             desktop_shortcut: cfg.default_desktop,
             start_menu_shortcut: cfg.default_start_menu,
+            associate_files: cfg.default_associate,
             autostart: cfg.default_autostart,
             run_in_tray: cfg.default_tray,
             start_minimized: cfg.default_minimized,
@@ -58,6 +63,12 @@ pub struct InstallReport {
     pub files_written: Vec<PathBuf>,
     pub dry_run: bool,
     pub plan: Option<InstallPlan>,
+    /// Pre-flight warnings (e.g. long-path risk) — surfaced before
+    /// extraction in the CLI and the session log.
+    pub warnings: Vec<String>,
+    /// Prior installed version when the target was an existing
+    /// install of ours (upgrade/reinstall/downgrade context).
+    pub prior_version: Option<String>,
 }
 
 /// Progress snapshot passed to the reporting callback during extraction.
@@ -244,29 +255,31 @@ pub fn perform_install_full(
         (None, None) => None,
     };
 
-    // File associations: capture the pre-install registry state BEFORE
-    // anything is written, so install.json can record the previous
-    // default handler + whether the ProgId key is ours to delete later.
-    // A prior install's records feed the upgrade carry-forward.
+    // The prior install record, when the target is an existing install
+    // of ours: its association records feed the upgrade carry-forward
+    // and its version feeds the upgrade/reinstall/downgrade decision.
+    let prior_record = fs::read_to_string(dir.join("install.json"))
+        .ok()
+        .and_then(|t| parse_install_json(&t));
     let prior_associations: Vec<AssociationRecord> = if ctx.dry_run {
         Vec::new()
     } else {
-        fs::read_to_string(dir.join("install.json"))
-            .ok()
-            .and_then(|t| parse_install_json(&t))
-            .map(|r| r.associations)
+        prior_record
+            .as_ref()
+            .map(|r| r.associations.clone())
             .unwrap_or_default()
     };
-    let assoc_records: Vec<AssociationRecord> = if ctx.dry_run || cfg.file_associations.is_empty() {
-        Vec::new()
-    } else {
-        match &store {
-            Some(s) => {
-                capture_association_records(cfg, plan.registry_root, &**s, &prior_associations)
+    let assoc_records: Vec<AssociationRecord> =
+        if ctx.dry_run || cfg.file_associations.is_empty() || !opts.associate_files {
+            Vec::new()
+        } else {
+            match &store {
+                Some(s) => {
+                    capture_association_records(cfg, plan.registry_root, &**s, &prior_associations)
+                }
+                None => synth_association_records(cfg, &prior_associations),
             }
-            None => synth_association_records(cfg, &prior_associations),
-        }
-    };
+        };
 
     if !ctx.dry_run {
         // Collision handling: a foreign non-empty target needs an
@@ -281,7 +294,43 @@ pub fn perform_install_full(
                     ),
                 ));
             }
-            TargetState::Ours => log.line("existing install found; upgrading in place"),
+            TargetState::Ours => {
+                // Version-aware upgrade: refuse a downgrade without an
+                // explicit --force, describe everything else honestly.
+                let prior = prior_record.as_ref().and_then(|r| r.version.clone());
+                if let Some(prior) = prior {
+                    use std::cmp::Ordering;
+                    match compare_versions(&cfg.version, &prior) {
+                        Ordering::Less if !ctx.force => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "downgrade refused: version {prior} is installed and this installer is {}; reinstall the newer version or use --force to downgrade",
+                                    cfg.version
+                                ),
+                            ));
+                        }
+                        Ordering::Less => {
+                            log.line(&format!(
+                                "downgrading from {prior} to {} (--force)",
+                                cfg.version
+                            ));
+                        }
+                        Ordering::Equal => {
+                            log.line(&format!("reinstalling {} over itself", cfg.version));
+                        }
+                        Ordering::Greater => {
+                            log.line(&format!(
+                                "existing install found; upgrading from {prior} to {}",
+                                cfg.version
+                            ));
+                        }
+                    }
+                } else {
+                    // Pre-version-tracking record: behave as before.
+                    log.line("existing install found; upgrading in place");
+                }
+            }
             _ => {}
         }
         // Disk-space check (platform layer measures free space).
@@ -369,11 +418,17 @@ pub fn perform_install_full(
         platform::after_files(cfg, opts, &dir, &plan);
     }
     log.line("install complete");
+    let warnings = long_path_warnings(&plan);
+    for w in &warnings {
+        log.line(w);
+    }
     Ok(InstallReport {
         install_dir: dir,
         files_written: files,
         dry_run: ctx.dry_run,
         plan: Some(plan),
+        warnings,
+        prior_version: prior_record.and_then(|r| r.version),
     })
 }
 
@@ -496,6 +551,16 @@ pub fn perform_uninstall_store(
     }
     log.line("uninstall complete");
     Ok(dir)
+}
+
+/// Copy the session log into the install folder (`install.log`) so it
+/// lives next to the program it describes. Uninstall sweeps the whole
+/// folder, so nothing lingers after removal.
+pub fn copy_log_to_install_dir(log: &InstallLog, dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let dest = dir.join("install.log");
+    fs::write(&dest, log.text())?;
+    Ok(dest)
 }
 
 #[cfg(windows)]

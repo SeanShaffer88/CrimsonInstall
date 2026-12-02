@@ -76,6 +76,7 @@ fn args_round_trip_is_lossless() {
         custom_dir: Some(PathBuf::from("D:\\My App")),
         desktop_shortcut: false,
         start_menu_shortcut: true,
+        associate_files: true,
         autostart: true,
         run_in_tray: true,
         start_minimized: false,

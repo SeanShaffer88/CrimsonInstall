@@ -99,6 +99,7 @@ pub fn installer_config() -> InstallerConfig {
         install_dir_name: INSTALL_DIR_NAME.to_string(),
         default_desktop: DEFAULT_DESKTOP,
         default_start_menu: DEFAULT_START_MENU,
+        default_associate: DEFAULT_ASSOCIATE,
         default_autostart: DEFAULT_AUTOSTART,
         default_tray: DEFAULT_TRAY,
         default_minimized: DEFAULT_MINIMIZED,

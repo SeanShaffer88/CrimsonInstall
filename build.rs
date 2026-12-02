@@ -329,6 +329,10 @@ fn main() {
         get_bool_d("default_start_menu", true)
     ));
     generated.push_str(&format!(
+        "pub const DEFAULT_ASSOCIATE: bool = {};\n",
+        get_bool_d("default_associate", true)
+    ));
+    generated.push_str(&format!(
         "pub const DEFAULT_AUTOSTART: bool = {};\n",
         get_bool("default_autostart")
     ));

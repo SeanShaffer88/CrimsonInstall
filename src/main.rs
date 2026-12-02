@@ -53,6 +53,9 @@ fn effective_options(cli: &Cli, cfg: &crimsoninstall::InstallerConfig) -> Instal
     if cli.touched.contains("start-menu") {
         opts.start_menu_shortcut = cli.options.start_menu_shortcut;
     }
+    if cli.touched.contains("associate") {
+        opts.associate_files = cli.options.associate_files;
+    }
     if cli.touched.contains("autostart") {
         opts.autostart = cli.options.autostart;
     }
@@ -106,7 +109,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 }
             }
             let log_path = session_log_path(cli, &cfg);
-            let mut log = InstallLog::new(Some(log_path));
+            let mut log = InstallLog::new(Some(log_path.clone()));
             // Disk space: measured on Windows against the resolved dir.
             #[cfg(windows)]
             let free_space = {
@@ -162,6 +165,9 @@ fn run_cli(cli: &Cli) -> ExitCode {
                                 report.files_written.len(),
                                 report.plan.as_ref().map(|p| p.total_bytes).unwrap_or(0)
                             );
+                            for w in &report.warnings {
+                                println!("warning: {w}");
+                            }
                         }
                         return ExitCode::SUCCESS;
                     }
@@ -173,11 +179,33 @@ fn run_cli(cli: &Cli) -> ExitCode {
                             report.dry_run
                         );
                     } else if !cli.silent {
+                        if let Some(prior) = &report.prior_version {
+                            println!(
+                                "Upgraded {} from {prior} to {}",
+                                cfg.program_name, cfg.version
+                            );
+                        }
                         println!(
                             "Installed {} to {}",
                             cfg.program_name,
                             report.install_dir.display()
                         );
+                        for w in &report.warnings {
+                            println!("warning: {w}");
+                        }
+                    }
+                    if cli.log_to_install_dir && !cli.dry_run {
+                        match crimsoninstall::install::copy_log_to_install_dir(
+                            &log,
+                            &report.install_dir,
+                        ) {
+                            Ok(dest) => {
+                                if !cli.silent {
+                                    println!("Log written to {}", dest.display());
+                                }
+                            }
+                            Err(e) => eprintln!("warning: could not write install.log: {e}"),
+                        }
                     }
                     if cli.launch && !cli.dry_run {
                         let target = report.install_dir.join(&cfg.exe_name);
@@ -285,6 +313,63 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 }
             }
         }
+        Action::Verify => {
+            let dir = opts.custom_dir.clone().unwrap_or_else(|| {
+                crimsoninstall::resolve_install_dir(opts.scope, cfg.dir_name(), &local, &pf, None)
+            });
+            let entries = crimsoninstall::unpack_archive(&config::active().payload)
+                .ok()
+                .map(|e| {
+                    e.into_iter()
+                        .filter(|(p, _)| !p.starts_with(".crimson/"))
+                        .collect::<Vec<_>>()
+                });
+            let registry = crimsoninstall::install::platform::registry_store();
+            #[cfg(windows)]
+            let (desktop, start_menu) = (
+                crimsoninstall::win::known_folder_path(crimsoninstall::win::FOLDERID_DESKTOP),
+                if opts.scope == crimsoninstall::Scope::System {
+                    crimsoninstall::win::known_folder_path(
+                        crimsoninstall::win::FOLDERID_COMMON_PROGRAMS,
+                    )
+                } else {
+                    crimsoninstall::win::known_folder_path(crimsoninstall::win::FOLDERID_PROGRAMS)
+                },
+            );
+            #[cfg(not(windows))]
+            let (desktop, start_menu): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+            let report = crimsoninstall::verify::verify_install(
+                &dir,
+                &cfg,
+                entries.as_deref(),
+                registry.as_deref(),
+                desktop.as_deref(),
+                start_menu.as_deref(),
+            );
+            if cli.json {
+                println!("{}", crimsoninstall::verify::report_json(&report));
+            } else {
+                for c in &report.checks {
+                    let mark = if c.skipped {
+                        "SKIP"
+                    } else if c.ok {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    };
+                    println!("{mark} {}: {}", c.name, c.detail);
+                }
+                println!(
+                    "{} passed, {} failed, {} skipped",
+                    report.passed, report.failed, report.skipped
+                );
+            }
+            if report.failed > 0 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
         Action::Gui => ExitCode::SUCCESS,
     }
 }
@@ -309,6 +394,16 @@ fn main() -> ExitCode {
         let (code, out) = crimsoninstall::paf::run_paf_cli(&args);
         if code == crimsoninstall::bundle::EXIT_OK {
             println!("{out}");
+        } else {
+            eprintln!("{out}");
+        }
+        return ExitCode::from(code);
+    }
+    // Hash mode: SHA-256 sums for arbitrary files.
+    if args.first().map(|s| s.as_str()) == Some("hash") {
+        let (code, out) = crimsoninstall::cli::run_hash_cli(&args[1..]);
+        if code == crimsoninstall::bundle::EXIT_OK {
+            print!("{out}");
         } else {
             eprintln!("{out}");
         }
@@ -957,8 +1052,9 @@ mod gui {
             ID_CHK_MINIMIZED,
             hinst,
         );
-        // File associations are config-declared (no checkbox): a short
-        // static line lists the extensions this install will register.
+        // File associations are config-declared, but the user gets one
+        // master switch: the same slot the old static "Will associate:"
+        // line occupied (same ID, same position, no layout shift).
         let assoc_text = if cfg.file_associations.is_empty() {
             String::new()
         } else {
@@ -967,13 +1063,13 @@ mod gui {
                 .iter()
                 .map(|a| a.extension.as_str())
                 .collect();
-            format!("Will associate: {}", exts.join(", "))
+            format!("Associate file types ({})", exts.join(", "))
         };
-        let assoc_line = make_control(
+        let chk_assoc = make_control(
             hwnd,
-            "STATIC",
+            "BUTTON",
             &assoc_text,
-            0,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
             316,
             460,
@@ -981,11 +1077,11 @@ mod gui {
             ID_ASSOC,
             hinst,
         );
-        set_font(assoc_line, body_font);
+        set_font(chk_assoc, body_font);
         if assoc_text.is_empty() {
-            ShowWindow(assoc_line, SW_HIDE);
+            ShowWindow(chk_assoc, SW_HIDE);
         } else {
-            st.view2.push(assoc_line);
+            st.view2.push(chk_assoc);
         }
         // Context verbs are likewise config-declared: a second static
         // line lists them ("Right-click: Edit (.sax)"); the buttons
@@ -1056,6 +1152,7 @@ mod gui {
         set_checked(radio_user, cfg.default_scope == Scope::User);
         set_checked(radio_sys, cfg.default_scope == Scope::System);
         // Checkbox defaults come from installer.toml `default_*` keys.
+        set_checked(chk_assoc, cfg.default_associate);
         set_checked(chk_desktop, cfg.default_desktop);
         set_checked(chk_menu, cfg.default_start_menu);
         set_checked(chk_auto, cfg.default_autostart);
@@ -1272,6 +1369,7 @@ mod gui {
                 custom_dir: custom,
                 desktop_shortcut: is_checked(GetDlgItem(hwnd, ID_CHK_DESKTOP)),
                 start_menu_shortcut: is_checked(GetDlgItem(hwnd, ID_CHK_STARTMENU)),
+                associate_files: is_checked(GetDlgItem(hwnd, ID_ASSOC)),
                 autostart: cfg.show_autostart && is_checked(GetDlgItem(hwnd, ID_CHK_AUTOSTART)),
                 run_in_tray: cfg.show_tray && is_checked(GetDlgItem(hwnd, ID_CHK_TRAY)),
                 start_minimized: cfg.show_minimized
@@ -1464,7 +1562,7 @@ mod gui {
                         );
                     }
                     ID_CHK_DESKTOP | ID_CHK_STARTMENU | ID_CHK_AUTOSTART | ID_CHK_TRAY
-                    | ID_CHK_MINIMIZED | ID_RADIO_USER | ID_RADIO_SYSTEM => {
+                    | ID_CHK_MINIMIZED | ID_ASSOC | ID_RADIO_USER | ID_RADIO_SYSTEM => {
                         // Owner-drawn check/radio: themed controls would
                         // paint the caption in system colours on a light
                         // box; here the caption is white on charcoal and
