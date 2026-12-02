@@ -133,6 +133,29 @@ handler first (Settings → Apps → Default apps), if any.
    `previous_shell_default`. Right-clicking the file no longer shows
    the verb.
 
+## Run 6 — packed-exe stamped identity (either account; needs a packed project)
+
+Pack a project whose manifest sets `icon_file` (v0.6.0 pack stamps the
+project's VERSIONINFO and icon into the stub before appending the
+bundle). Work with the packed Setup.exe itself — no install needed
+for steps 1–2.
+
+1. Look at the packed Setup.exe in Explorer (large-icons view).
+   **Expected:** the file shows the **project's** icon (from its
+   `icon_file`), not the CrimsonInstall stub icon.
+2. Right-click the packed Setup.exe → **Properties → Details**.
+   **Expected:** File description is "<Program> Setup", Product name
+   is the project's name, File/Product version are the project's
+   version, Company is the publisher, and the file name matches the
+   packed output's name. (Cross-check on the build host:
+   `crimsoninstall inspect <packed> --json` shows the same strings
+   under `version_info`, with `icon.custom: true`.)
+3. Install from that packed exe, then check the install folder.
+   **Expected:** `Uninstall.exe` is stub-sized — noticeably smaller
+   than the packed Setup.exe (it is the stamped stub prefix only;
+   the bundle is not copied). Uninstall via Run 2's flow completes
+   normally from that slim copy.
+
 ## Results table (fill in per run)
 
 | Date | Windows build | Installer version | Run | Result | Notes |
@@ -142,6 +165,7 @@ handler first (Settings → Apps → Default apps), if any.
 | | | | 3 — system install | | |
 | | | | 4 — cancel + collision | | |
 | | | | 5 — file associations | | |
+| | | | 6 — packed-exe stamped identity | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.

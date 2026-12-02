@@ -1,6 +1,6 @@
 # AI Packaging Contract — CrimsonInstall Packager Mode
 
-**Schema version: v0.5.0** (bundle format version 2; version 1 bundles
+**Schema version: v0.6.0** (bundle format version 2; version 1 bundles
 remain readable). This document is the exact contract for an AI operator
 packaging any of SEAN's Windows projects with CrimsonInstall. Follow it
 literally; report results in the terms it defines.
@@ -51,7 +51,7 @@ Flat `key = value` lines; `#` comments; strings in double quotes.
 | `show_minimized` | bool | `false` | Show the "start minimized to tray" checkbox |
 | `built_by` | string | `Built by Sean Shaffer` | View 1 header line; empty string hides it |
 | `window_title` | string | `<Program> Setup` | Window title |
-| `icon_file` | string (path) | `assets/icon.ico` | **Template mode only** — in pack mode the exe keeps the stub's icon |
+| `icon_file` | string (path) | `assets/icon.ico` | Project `.ico` (resolved relative to the manifest in pack mode). Template mode: embedded by `build.rs`. Pack mode (v0.6.0+): stamped into the stub's PE resources at pack time, replacing the stub icon at every size the `.ico` provides |
 | `install_dir_name` | string | `program_name` | Install folder name (may differ from the display name) |
 | `default_desktop` | bool | `true` | Initial state of the Desktop shortcut checkbox |
 | `default_start_menu` | bool | `true` | Initial state of the Start Menu checkbox |
@@ -175,14 +175,25 @@ crimsoninstall pack \
   what gets embedded): `--name`, `--version`, `--exe`, `--tagline`,
   `--license <file>`, `--scope user|system`, `--autostart`,
   `--no-autostart`, `--tray`, `--minimized`.
+- **Stamping (v0.6.0, default):** before appending the bundle, `pack`
+  stamps the project's identity into a copy of the stub's PE resources:
+  `RT_VERSION` is replaced with the project's VERSIONINFO
+  (FileDescription "<Program> Setup", ProductName, File/ProductVersion
+  from the manifest version, CompanyName = publisher,
+  OriginalFilename = the output file name), and when the manifest sets
+  `icon_file`, the project's `.ico` replaces the stub's icon at every
+  size it provides. Everything else (notably the manifest) is preserved
+  byte-for-byte; the PE checksum is zeroed. `--no-stamp` skips stamping
+  and packs the pristine stub.
 - `pack` refuses a stub that already carries a bundle, writes the output,
   then **verifies its own output** (footer, CRC, archive listing, config
   round-trip) before reporting success; on verification failure it
   deletes the output and exits 3.
 - Exit codes: `0` ok · `2` usage error · `3` verification failed ·
   `4` I/O error. With `--json`, stdout is one JSON object with `out`,
-  `size`, `sha256`, `stub_size`, `program_name`, `version`, `payload`
-  (path + size per file).
+  `size`, `sha256`, `stub_size`, `stamped_stub_size`, `stamped`
+  (`{"version": bool, "icon": bool}`), `program_name`, `version`,
+  `payload` (path + size per file).
 
 ## Verification you must run and report
 
@@ -194,8 +205,14 @@ crimsoninstall inspect <Name>-v<Version>-x64-Setup.exe --json
 
 Report: `bundle: true`, the config `program_name` / `version` /
 `exe_name`, `crc_ok: true`, the payload listing (paths + sizes), and the
-output's `sha256`. A packed installer whose inspect output disagrees
-with the manifest is a failed pack — do not ship it.
+output's `sha256`. `inspect` also reads the stamped identity back from
+the PE resources: `version_info` (the VERSIONINFO strings — expect the
+project's name/version/publisher and the output file name as
+OriginalFilename) and `icon` (`sizes`, and `custom: true` when a project
+icon was stamped — `custom` is judged against the running binary's own
+stub icon and is `null` when no reference is available). A packed
+installer whose inspect output disagrees with the manifest is a failed
+pack — do not ship it.
 
 ## How it works (so you can reason about failures)
 
@@ -208,19 +225,25 @@ with the manifest is a failed pack — do not ship it.
 - Install extraction skips `.crimson/` entries — they are metadata,
   never program files.
 - The installer copies itself into the install folder as
-  `Uninstall.exe`. **Size note:** that copy includes the bundle, so the
-  uninstaller of a packed install is as large as the whole Setup.exe.
-  Uninstall does not depend on the bundle (it reads `install.json` and
-  the registry), so this is a size cost, not a correctness issue.
-- `strip` removes a bundle and restores the stub byte-for-byte
-  (proven by test: pack → strip is an identity).
+  `Uninstall.exe`. **Size note (v0.6.0):** a packed installer copies
+  only its stub prefix — the stamped stub, everything before the
+  bundle — so the uninstaller stays stub-sized. Uninstall never reads
+  the bundle (it works from `install.json` and the registry).
+  Template-mode installs (no bundle) copy the whole file, as before.
+- `strip` removes a bundle and returns the stub the file was packed
+  from — the **stamped** stub for a default pack (stamping is
+  idempotent: strip → pack reproduces the packed file byte-for-byte).
+  For a `--no-stamp` pack, strip restores the pristine stub
+  byte-for-byte (proven by test: pack → strip is an identity there).
 
 ## Known limitations (state these, don't hide them)
 
-- A packed exe keeps the **stub's icon and PE version metadata** —
-  per-project icons/metadata would need PE resource editing; that is
-  future work, not part of this contract. (Template-mode builds do get
-  per-project VERSIONINFO + `icon_file` from `build.rs`.)
+- A packed exe's identity is the **stamped** one (v0.6.0): project
+  VERSIONINFO always, project icon when `icon_file` is set — without
+  `icon_file` the packed exe keeps the stub's icon. `strip` returns
+  the stamped stub, not the pristine one (use `pack --no-stamp` when
+  byte-exact stub recovery matters). Stamping zeroes the PE checksum
+  (the binaries are unsigned).
 - A packed install into a non-empty folder that isn't a previous
   install of the same project needs the user's Overwrite confirmation
   (GUI) or `--force` (CLI); a previous install of ours upgrades in
@@ -252,11 +275,13 @@ The repo carries a complete second project at `examples/second-project/`
 crimsoninstall pack \
   --manifest examples/second-project/installer.toml \
   --payload  examples/second-project/payload \
-  --stub     dist/CrimsonInstall-v0.5.0-x64-Setup.exe \
+  --stub     dist/CrimsonInstall-v0.6.0-x64-Setup.exe \
   --out      SecondApp-v2.5-x64-Setup.exe --json
 crimsoninstall inspect SecondApp-v2.5-x64-Setup.exe --json
 ```
 
 Expected inspect result: `bundle: true`, program `SecondApp`, version
 `2.5`, exe `SecondApp.bat`, payload listing `SecondApp.bat` and
-`data/note.txt`, `crc_ok: true`.
+`data/note.txt`, `crc_ok: true`, and `version_info` showing
+ProductName `SecondApp`, FileVersion `2.5` (the example sets no
+`icon_file`, so the icon stays the stub's).

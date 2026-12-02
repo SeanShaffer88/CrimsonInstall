@@ -102,3 +102,18 @@ context-menu / verb / `shell\` registration material — none present
 (docs/contracts library, no code), so the feature is hand-rolled on
 the v0.4.0 in-repo patterns; nothing to credit beyond the standing
 packaging/verification patterns above.
+
+## v0.6.0 roadmap completion → implementation
+
+**The roadmap is complete.** Every item SEAN specified across
+v0.1.0–v0.5.0 is implemented, and the limitations carried since
+v0.2.0 are closed:
+
+| Spec item | State | Where |
+|---|---|---|
+| PE resource stamping in pack mode: RT_VERSION always (same six strings as `build.rs`), RT_GROUP_ICON + RT_ICON from `icon_file` when set, everything else (incl. RT_MANIFEST) preserved byte-for-byte, growth shifts following sections, checksum zeroed | Implemented — pure-Rust PE resource editor, no new crates | `src/peres.rs`, `src/bundle.rs` (`stamp_stub`, `build_packed_stamped`), `tests/v06_tests.rs` |
+| `inspect` reports stamped identity (VERSIONINFO strings read back, icon sizes, custom-icon flag vs the running binary's stub icon); pack `--json` gains `stamped` + `stamped_stub_size` | Implemented | `src/bundle.rs` (`stamped_summary`, `stamped_json`), `src/peres.rs` (`resource_summary`, `parse_version_strings`) |
+| `strip` returns the stamped stub; stamping idempotent (strip → pack byte identity); `pack --no-stamp` restores the pristine-stub pack → strip identity | Implemented | `src/bundle.rs`, `tests/v06_tests.rs` |
+| Root `LICENSE` with the identical MIT text as `license.txt` (both files stay) | Implemented | `LICENSE` |
+| Slim `Uninstall.exe` for packed installs: stub prefix only, full-copy fallback, template mode unchanged | Implemented | `src/bundle.rs` (`uninstaller_bytes`), `src/install.rs`, `tests/v06_tests.rs` |
+| Field verification for stamped identity | Prepared — run-sheet Run 6 (Explorer icon + file Properties); runtime stays Unverified | `docs/FIELD_VERIFICATION.md` |
