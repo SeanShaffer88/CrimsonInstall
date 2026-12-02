@@ -928,7 +928,7 @@ fn unpack_archive_v2(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ArchiveError
                 stored
             }
             1 => {
-                let d = deflate::inflate(&stored)
+                let d = deflate::inflate_limited(&stored, orig_len)
                     .map_err(|e| ArchiveError(format!("inflate {path}: {e}")))?;
                 if d.len() != orig_len {
                     return Err(ArchiveError("inflated entry length mismatch".into()));
