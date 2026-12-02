@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+Tests and documentation only; no behaviour changes.
+
+- **Edge-case tests (`tests/edge_tests.rs`):** archive round-trips and
+  on-disk extraction for paths beyond the 260-char MAX_PATH, a
+  ~2,000-byte path, and a 255-byte single component; Unicode filenames
+  (Japanese, Chinese, Korean, composed and combining accents, emoji,
+  Arabic/Hebrew, Greek, Cyrillic, mixed scripts) round-tripping
+  byte-exact and extracting to disk; Unicode program names surviving
+  `install.json` verbatim; 10,000-file archives in v1 and v2
+  (store + deflate), 2,000 files extracted to disk, an empty archive,
+  and the per-entry store fallback for incompressible data. The
+  shipped sample payload is unchanged and stays small.
+- **DEFLATE encoder limitation documented plainly:** fixed-Huffman
+  only, one block, greedy chain-1 LZ77, 32 KB window — ratio trails
+  zlib/7-Zip. Documented in `src/deflate.rs`, the README's Design
+  decisions, and QUALITY.md's known limitations, together with the
+  weighed-and-deferred options (a `miniz_oxide`/`flate2` dependency,
+  or a larger hand-rolled dynamic-Huffman encoder) and the reasoning.
+- **README:** new "How this compares to Inno Setup / NSIS / WiX for
+  small tools" section — where each established installer wins, the
+  narrow list where CrimsonInstall wins, and where it plainly loses.
+
 ## [0.6.0] - 2026-12-01
 
 Roadmap completion: pack-mode PE resource stamping, a root `LICENSE`,

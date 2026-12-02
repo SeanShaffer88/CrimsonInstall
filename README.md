@@ -128,6 +128,63 @@ A real-shaped example — a tray utility called TrayNote with a helper:
    Two booleans are all the app needs; no registry probing, no config
    file of its own.
 
+## How this compares to Inno Setup / NSIS / WiX for small tools
+
+Honest version, because the honest version is the useful one:
+CrimsonInstall exists for one narrow job — putting SEAN's own small
+Windows tools onto his own machines — and the established installers
+are better than it at almost everything else.
+
+**Where Inno Setup wins.** Inno is the default recommendation for
+most people, including for small tools. Decades of field use, LZMA2
+compression that will beat CrimsonInstall's hand-rolled DEFLATE on
+nearly any payload, a Pascal scripting engine for arbitrary install
+logic, components/tasks/languages, silent-install conventions every
+tool in the ecosystem understands, and an answer to every edge case
+already written down somewhere. If you need any of that, use Inno.
+
+**Where NSIS wins.** A tiny stub, a mature scripting language, a huge
+plugin ecosystem, and years of hardening in exactly the weird corners
+( locked files, in-use DLLs, downgrade handling) that a young
+installer has not met yet. If installer size above all else matters,
+or you need its plugin behaviours, NSIS is the proven pick.
+
+**Where WiX wins.** WiX produces real MSI packages: enterprise
+deployment via Group Policy / Intune / SCCM, transactional rollback,
+patching (MSP), advertised features, per-machine COM and service
+registration done the Windows Installer way. Anything headed for a
+managed fleet belongs in WiX. CrimsonInstall does not produce MSI at
+all and never will pretend to.
+
+**Where CrimsonInstall wins — the narrow list.**
+
+- **One config file, no scripting language.** The whole per-project
+  surface is a single `installer.toml` plus a payload folder. There is
+  no Pascal, no NSIS script, and no WiX XML to learn or debug.
+- **Pack mode.** A new project's Setup.exe is produced by appending a
+  bundle to a prebuilt stub — no rebuild, no toolchain, scriptable
+  end-to-end (an AI contract is in `docs/AI_PACKAGING.md`).
+- **Full CLI parity.** Every GUI capability is a command-line
+  operation; install, uninstall, dry-run and planning are testable
+  operations first and a window second. The install plan exists as
+  data before anything touches the disk or registry.
+- **Zero dependencies.** One Rust crate (windows-sys) between the
+  source and the metal; the entire installer, compression included,
+  is auditable in one sitting.
+- **It looks like SEAN's other tools** — same charcoal/crimson UI,
+  same conventions — because it is one of them, not a general tool
+  wearing a skin.
+
+**Where CrimsonInstall plainly loses (no spin).** Compression ratio
+(fixed-Huffman-only encoder — see *Design decisions*). No MSI, no
+enterprise deployment story, no localization, no component/task
+system, no download-on-demand, no repair mode. Its Windows runtime is
+young: parts are still **Unverified** on a real PC (see the Status
+section), while the three tools above have millions of installs
+behind them. It is also Windows-only and single-author maintained.
+For SEAN's small tools those losses don't bite; for almost anyone
+else's installer, they might — and Inno is right there.
+
 ## Gotchas
 
 - **DPI scaling:** the manifest declares Per-Monitor DPI v2, so the
@@ -254,6 +311,21 @@ same operations install two different projects from two different configs.
 - **Operations first.** All install logic lives in `src/install.rs` /
   `src/lib.rs` as testable operations; the GUI (`src/main.rs`) and CLI are
   thin surfaces over them.
+- **Compression is deliberately basic.** The DEFLATE *decoder* is
+  complete (stored, fixed-Huffman and dynamic-Huffman blocks), but the
+  *encoder* is fixed-Huffman-only: one block for the whole input,
+  greedy LZ77 with a single-candidate hash match, 32 KB window. It
+  never expands an entry (incompressible data is stored verbatim), but
+  its ratio trails zlib/7-Zip — roughly zlib level 1–3 on text,
+  sometimes worse on mixed/binary payloads. A crate
+  (`miniz_oxide` / `flate2`) or a hand-rolled dynamic-Huffman encoder
+  would close the gap; both were weighed and deferred — a new
+  dependency costs audit surface this zero-dependency project doesn't
+  spend lightly, and ~250 more lines of hand-rolled encoder is bug
+  surface in the one component where a silent bug corrupts payloads.
+  The full reasoning lives in `src/deflate.rs`. If a real payload ever
+  makes the size gap matter, the encoder can grow without changing
+  the archive format.
 - Charcoal `#1A1A1E` background, crimson `#DC2645` accents (owner-drawn
   primary buttons), white/gray text via `WM_CTLCOLOR*`. Per-Monitor DPI v2
   via the embedded manifest.
