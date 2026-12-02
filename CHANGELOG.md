@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.7.0] - 2026-12-02
 
 - **Built-in verify (`--verify`, new `src/verify.rs`):** the
   `scripts/field-verify.ps1` post-condition checklist is now a

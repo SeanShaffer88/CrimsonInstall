@@ -102,9 +102,9 @@ not make MSI packages at all.
   decisions).
 - No MSI, no enterprise deployment, no languages other than English,
   no component or task system, no repair mode.
-- Young and little-tested in the real world. Parts of its Windows
-  behaviour are still unverified on a real PC (see Status). Inno,
-  NSIS, and WiX have millions of installs behind them.
+- Young and maintained by one person; its Windows behaviour is
+  field-verified on SEAN's machines (see Status), not by millions of
+  installs like Inno, NSIS, and WiX.
 - Windows only, and maintained by one person.
 
 For SEAN's small tools, those losses do not bite. For most other
@@ -276,10 +276,13 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.6.0. How the installer behaves on a real Windows PC — the actual
-install, the UAC prompt, shortcut creation, file associations,
-uninstall — is **Unverified**. See `QUALITY.md`. A field run-sheet
-is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
-with an automated checker (`scripts/field-verify.ps1`). Pack,
-inspect, strip, and extract are verified on the build host,
-including two proof packs in `dist/proof/`.
+v0.7.0. The real-PC field run is **complete**: actual installs, the
+UAC prompt, shortcut creation, file associations and right-click
+verbs, packed-exe installs, uninstall (including the reboot-scheduled
+self-delete), and the GUI all verified on SEAN's Windows machines —
+see `QUALITY.md` for the row-by-row evidence, and
+[`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md) with its
+automated checker (`scripts/field-verify.ps1`) for the run-sheet that
+was executed. Pack, inspect, strip, extract, and `paf-tree` are
+verified on the build host, including two proof packs in
+`dist/proof/`.
