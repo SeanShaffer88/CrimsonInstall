@@ -8,6 +8,48 @@
 //! (3-byte hash → most recent position, greedy, max chain 1). It is
 //! deliberately simple; correctness beats ratio, and typical text
 //! payloads still shrink well.
+//!
+//! ## Encoder limitations (known, accepted — read before relying on ratio)
+//!
+//! - **Fixed Huffman only.** The encoder never builds dynamic Huffman
+//!   tables, so it cannot adapt code lengths to the payload's actual
+//!   byte statistics. Data whose frequencies differ a lot from the
+//!   fixed table's assumptions compresses noticeably worse than with
+//!   zlib/7-Zip at their default settings.
+//! - **One block for the whole input.** No block splitting, so a
+//!   payload whose character changes halfway through gets one
+//!   compromise encoding for all of it.
+//! - **Greedy, chain-1 LZ77.** Only the single most recent hash match
+//!   is considered; no lazy matching, no chain search. Some matches a
+//!   real compressor would find are missed.
+//! - **32 KB window** (the DEFLATE maximum, but still a cap):
+//!   repetitions further back than 32 KB are invisible.
+//! - Net effect: expect output roughly in the zlib level-1..3
+//!   neighbourhood on text, sometimes worse on mixed/binary payloads.
+//!   Incompressible entries are stored verbatim instead (the v2
+//!   archive writer falls back per entry), so deflate mode never
+//!   *inflates* a file beyond a few header bytes.
+//!
+//! ## Why not a crate, or a bigger hand-rolled encoder? (reviewed 2026-12-02)
+//!
+//! - A crate (`miniz_oxide`, or `flate2` with the pure-Rust backend)
+//!   would buy a dynamic-Huffman encoder and better matching for one
+//!   dependency. The project rule is zero dependencies beyond
+//!   windows-sys without SEAN's explicit approval, and the cost is
+//!   real here: another supply chain to audit, and a compressor whose
+//!   internals this codebase cannot inspect line by line the way it
+//!   can these ~460 lines.
+//! - A complete hand-rolled dynamic-Huffman encoder is the other
+//!   option: roughly 200–300 more lines (length-limited tree building,
+//!   run-length encoding of code lengths, lazy matching) and a
+//!   proportionally larger bug surface in exactly the component where
+//!   a silent bug corrupts payloads.
+//! - Decision: **keep the simple encoder for now.** Payloads for the
+//!   small tools this installer serves are modest, the decoder (the
+//!   half that must be right about other people's data) is complete,
+//!   and the ratio gap is a size cost, not a correctness cost.
+//!   Revisit if a real payload shows the gap matters — the archive
+//!   format would not need to change, only this encoder.
 
 use std::fmt;
 
