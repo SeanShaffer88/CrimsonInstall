@@ -98,10 +98,10 @@ not make MSI packages at all.
 
 **Where CrimsonInstall is worse — plainly:**
 
-- Weaker compression (fixed-Huffman DEFLATE only; see Design
-  decisions).
+- Weaker compression than zlib/7-Zip at high settings (greedy
+  chain-1 matching; see Design decisions).
 - No MSI, no enterprise deployment, no languages other than English,
-  no component or task system, no repair mode.
+  no component or task system.
 - Young and maintained by one person; its Windows behaviour is
   field-verified on SEAN's machines (see Status), not by millions of
   installs like Inno, NSIS, and WiX.
@@ -123,7 +123,9 @@ installers, they might.
   options the config enables (start at login, run in tray, start
   minimized). If the target folder holds another program's files,
   the installer stops and asks first; reinstalling the same version
-  is an upgrade, and a downgrade needs `--force`. Before extracting,
+  is an upgrade, and a downgrade needs `--force`. A damaged install
+  of ours can be restored with `--repair` (payload re-extracted over
+  the existing folder, no uninstall round-trip). Before extracting,
   it checks free disk space and, if the config sets one, the minimum
   Windows build.
 - **Progress:** files extract on a background thread with a progress
@@ -200,20 +202,22 @@ installers, they might.
 - **Operations first.** All install logic lives in `src/install.rs`
   and `src/lib.rs` as operations that can be tested without the
   window. The window and the command line are thin layers over them.
-- **Compression is basic on purpose.** The DEFLATE decoder is
-  complete: it reads stored, fixed-Huffman, and dynamic-Huffman
-  blocks. The encoder is fixed-Huffman only: one block for the whole
-  input, simple greedy matching, a 32 KB window. It never makes a
-  file bigger (data that will not compress is stored as-is), but its
-  output is larger than what zlib or 7-Zip produce — roughly zlib
-  level 1–3 on text, sometimes worse on mixed or binary data. Using
-  a compression crate, or writing a larger encoder, was considered
-  and put off: a new dependency adds code this project cannot audit
-  line by line, and a bigger hand-written encoder adds bug risk in
-  the one place where a silent bug corrupts payloads. The full
-  reasoning is in `src/deflate.rs`. If a real payload ever makes the
-  size gap matter, the encoder can grow without changing the archive
-  format.
+- **Compression stays dependency-free and auditable.** The DEFLATE
+  decoder is complete: it reads stored, fixed-Huffman, and
+  dynamic-Huffman blocks. The encoder tokenizes the input with
+  simple greedy matching (chain 1, 32 KB window), then writes both a
+  fixed-Huffman and a dynamic-Huffman block — the dynamic tables are
+  built from the payload's actual symbol frequencies, with
+  length-limited trees and run-length-coded code lengths — and keeps
+  the smaller serialization. Skewed data that the fixed table handled
+  poorly now compresses in the zlib mid-level neighbourhood; high-
+  setting zlib/7-Zip still win on mixed or binary payloads thanks to
+  lazy matching and block splitting. A compression crate was
+  considered and rejected: a new dependency adds code this project
+  cannot audit line by line, and the hand-rolled encoder is
+  cross-checked against Python zlib in the tests. The full reasoning
+  is in `src/deflate.rs`. The archive format did not change; an
+  entry that will not compress is still stored as-is.
 - **Colours:** charcoal `#1A1A1E` background, crimson `#DC2645`
   accents. Per-Monitor DPI v2, set in the embedded manifest.
 
@@ -240,6 +244,7 @@ Everything the window can do can be done from the command line:
 | `--dry-run` | Print the plan; change nothing |
 | `--verify [--dir <path>]` | Check an installed program against its `install.json` (files + CRC, registry, shortcuts) |
 | `--force` | Install into a non-empty folder that is not ours; also allows a deliberate downgrade |
+| `--repair` | Re-extract the payload over our existing install (no uninstall round-trip, no downgrade guard) |
 | `--log <path>` | Session log path (default `%TEMP%\<Prog>-install.log`) |
 | `--log-to-install-dir` | Also write the session log into the install folder (`install.log`) |
 | `--verbose` / `--debug` / `--trace` | Logging verbosity |

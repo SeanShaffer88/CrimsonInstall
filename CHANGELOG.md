@@ -1,5 +1,43 @@
 # Changelog
 
+## [Unreleased]
+
+- **Repair mode (`--repair`):** re-extracts the payload over an
+  existing install of ours without the uninstall round-trip — for
+  restoring a damaged or tampered install folder. Repair skips the
+  v0.7.0 downgrade guard (the payload is restored as-is, version
+  history is irrelevant) but keeps every other guard: a foreign
+  target is still refused, registry/shortcut/association handling
+  and the uninstall key are re-asserted as in a normal install, and
+  a fresh target behaves exactly like `--install`.
+
+- **Dynamic-Huffman DEFLATE encoder:** the encoder now builds a
+  dynamic Huffman block from the payload's actual symbol frequencies
+  (length-limited tree construction, canonical codes, RFC 1951
+  16/17/18 run-length coding of code lengths), serializes both a
+  fixed-Huffman and a dynamic-Huffman block, and keeps the smaller
+  one. Skewed payloads that the fixed table handled poorly now
+  compress as well as mid-level zlib; matching stays greedy chain-1
+  LZ77 with a 32 KB window and the archive format is unchanged.
+  Rust-encoded output is cross-checked against Python zlib in the
+  tests and was verified against `zlib.decompress` on skewed text,
+  long zero runs, all 256 byte values, Fibonacci-frequency data
+  (exercising the 15-bit length limit), 100 KB of random data, and
+  empty/tiny inputs during development.
+
+- **CI gates the windows-gnu release target:** the `gate` job now
+  installs the `x86_64-pc-windows-gnu` target and runs the release
+  build for it, matching what `scripts/build-release.ps1` and the
+  release workflow produce — a broken gnu-only build fails the PR
+  instead of the release.
+
+- **Release-script polish:** `scripts/build-release.ps1` derives the
+  release version from `Cargo.toml` instead of a hardcoded string
+  (one source of truth; a version bump no longer needs a script
+  edit), and computes `SHA256SUMS.txt` with the installer's own
+  `hash` subcommand (falling back to `Get-FileHash` when the exe
+  cannot run in the staging environment).
+
 ## [0.7.0] - 2026-12-02
 
 - **Built-in verify (`--verify`, new `src/verify.rs`):** the

@@ -133,6 +133,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
             let ctx = crimsoninstall::install::InstallCtx {
                 dry_run: cli.dry_run,
                 force: cli.force,
+                repair: cli.repair,
                 progress: Some(&mut progress),
                 free_space,
                 ..Default::default()
@@ -179,17 +180,25 @@ fn run_cli(cli: &Cli) -> ExitCode {
                             report.dry_run
                         );
                     } else if !cli.silent {
-                        if let Some(prior) = &report.prior_version {
+                        if cli.repair {
                             println!(
-                                "Upgraded {} from {prior} to {}",
-                                cfg.program_name, cfg.version
+                                "Repaired {} to {}",
+                                cfg.program_name,
+                                report.install_dir.display()
+                            );
+                        } else {
+                            if let Some(prior) = &report.prior_version {
+                                println!(
+                                    "Upgraded {} from {prior} to {}",
+                                    cfg.program_name, cfg.version
+                                );
+                            }
+                            println!(
+                                "Installed {} to {}",
+                                cfg.program_name,
+                                report.install_dir.display()
                             );
                         }
-                        println!(
-                            "Installed {} to {}",
-                            cfg.program_name,
-                            report.install_dir.display()
-                        );
                         for w in &report.warnings {
                             println!("warning: {w}");
                         }

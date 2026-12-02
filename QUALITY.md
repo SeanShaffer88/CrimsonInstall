@@ -7,7 +7,7 @@ Unverified; nothing here inflates past the evidence.
 |---|---|---|
 | Config parsing (hand-written TOML subset) | Verified | Host tests incl. rejection of malformed input, all v0.3.0 keys, `[[extra_shortcut]]` sections, and serialize→parse round-trips (template + bundle serializers) |
 | Payload archive pack/unpack (v1 + v2) | Verified | Round-trip tests incl. subfolders, empty files, truncation and `..` traversal rejection; v2 per-entry store/deflate flags; a v1 fixture built by the old writer still unpacks; edge tests (`tests/edge_tests.rs`) cover paths past MAX_PATH and ~2,000 bytes, a 255-byte single component, Unicode filenames (CJK, composed + combining accents, emoji, RTL scripts) round-tripping byte-exact and extracting to disk, 10,000-file archives, an empty archive, and the store fallback for incompressible data. Format/host logic field-verified too: deep custom install dirs exercise the long-path warning on a real PC |
-| DEFLATE (hand-rolled inflate + fixed-Huffman LZ77 encoder) | Verified | Three Python-zlib fixtures (dynamic Huffman, level-9 binary, stored blocks) embedded with provenance inflate correctly; Rust-encoded output decompresses under Python zlib (checked in the release gate) and round-trips in tests; text fixture shrinks to under a quarter |
+| DEFLATE (hand-rolled inflate + fixed/dynamic-Huffman LZ77 encoder) | Verified | Three Python-zlib fixtures (dynamic Huffman, level-9 binary, stored blocks) embedded with provenance inflate correctly; Rust-encoded output decompresses under Python zlib (checked in the release gate and verified in the sandbox on skewed text, long zero runs, all 256 byte values, Fibonacci-frequency data, 100 KB random, and empty/tiny inputs) and round-trips in tests; the encoder's dynamic block is asserted via the BTYPE bits, and the 15-bit tree length limit is exercised by Fibonacci-frequency fixtures |
 | Scope path resolution | Verified | Host tests for user/system/custom paths |
 | CLI parse + elevated-relaunch arg round-trip | Verified | Lossless round-trip test incl. quoted path with a space |
 | Reconfigurability (different config → different project) | Verified | Test installs two different projects with the same operations, checks files + `install.json`, uninstalls one |
@@ -48,14 +48,15 @@ Unverified; nothing here inflates past the evidence.
   handler on Windows 10/11 (hash-protected by design; no workaround
   attempted) — the program is registered and listed in Open With, and
   becomes the default only where Windows honours legacy defaults.
-- The DEFLATE encoder is fixed-Huffman-only (one block, greedy
-  chain-1 LZ77, 32 KB window): compression ratio trails zlib/7-Zip,
-  roughly zlib level 1–3 on text and sometimes worse on mixed/binary
-  payloads. Incompressible entries are stored verbatim, so deflate
+- The DEFLATE encoder matches greedily (chain 1, 32 KB window, one
+  block for the whole input) between a fixed-Huffman and a
+  dynamic-Huffman serialization; dynamic tables close the old
+  fixed-only ratio gap on skewed data, but high-setting zlib/7-Zip
+  still compress mixed/binary payloads smaller (lazy matching, block
+  splitting). Incompressible entries are stored verbatim, so deflate
   mode never meaningfully expands a file. The decoder is complete.
-  A crate or a larger hand-rolled encoder was weighed and deferred;
-  the reasoning is documented in `src/deflate.rs` and the README's
-  Design decisions.
+  A compression crate was weighed and rejected; the reasoning is
+  documented in `src/deflate.rs` and the README's Design decisions.
 - Sample payload is a `.bat` demo, by design (see README).
 - Cancel is checked between files, not mid-file; template-scale
   payloads extract near-instantly per file.
