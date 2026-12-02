@@ -25,13 +25,19 @@ exercise different code paths and different registry roots.
    **Expected:** the window opens centered, charcoal background, white
    text on the dark background (no white boxes behind labels), crimson
    Continue button, "Built by Sean Shaffer" header (unless the project
-   config sets `built_by = ""`), program name / version / tagline shown.
-2. Click **Read here** on View 1.
+   config sets `built_by = ""`), program name shown with the tagline
+   under it in smaller text (wrapped, not cut off) and the version on
+   its own line under the tagline. For a packed project installer, the
+   window's title-bar icon and the taskbar icon are the project's icon,
+   not the generic Windows icon (v0.7.1 checks).
+2. Click **Read License** on View 1.
    **Expected:** the license text appears inside the window, read-only;
-   **Back** returns to View 1. The *View License Agreement* link still
-   opens the license in the default text editor.
+   **Back** returns to View 1. (There is no license link on View 1 —
+   it was removed in v0.7.1.)
 3. Continue → View 2. Leave scope on **Per-user**.
-   **Expected:** install path shows
+   **Expected:** the selected scope radio shows a solid crimson dot and
+   each checked box shows a white check on crimson (v0.7.1 checks);
+   install path shows
    `%LocalAppData%\Programs\<Program>`; no UAC prompt appears at any
    point in this run.
 4. Leave Desktop + Start Menu checked; if the project shows them, also
