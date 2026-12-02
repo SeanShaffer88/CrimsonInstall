@@ -304,6 +304,16 @@ fn main() -> ExitCode {
         }
         return ExitCode::from(code);
     }
+    // PAF tree mode: PortableApps.com Format directory generation.
+    if args.first().map(|s| s.as_str()) == Some("paf-tree") {
+        let (code, out) = crimsoninstall::paf::run_paf_cli(&args);
+        if code == crimsoninstall::bundle::EXIT_OK {
+            println!("{out}");
+        } else {
+            eprintln!("{out}");
+        }
+        return ExitCode::from(code);
+    }
     // Running as Uninstall.exe with no arguments: confirm + uninstall (GUI
     // prompt on Windows, plain CLI behaviour elsewhere).
     if args.is_empty()

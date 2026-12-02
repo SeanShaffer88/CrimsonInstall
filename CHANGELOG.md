@@ -2,7 +2,28 @@
 
 ## [Unreleased]
 
-Tests and documentation only; no behaviour changes.
+- **PortableApps.com Format tree mode (`paf-tree`, new `src/paf.rs`):**
+  a new subcommand turns `installer.toml` + a payload folder into a
+  PortableApps.com Format directory tree (`App\AppInfo\appinfo.ini`,
+  `App\<BaseAppName>\` payload, empty `Data\`, root `help.html`, plus
+  `appicon.ico` and `License.txt` when the project provides them),
+  ready for the official PortableApps.com Installer — which is itself
+  scriptable (`PortableApps.comInstaller.exe <dir>` builds
+  `<dir>_<PackageVersion>.paf.exe`). No new dependencies: the `.paf.exe`
+  is deliberately not reproduced here, since it is an NSIS installer
+  owned by the PA.c toolchain. The `[paf]` manifest section carries the
+  PA.c-specific fields (name, appid, base_app_name, category,
+  description, homepage, language, the four `[License]` flags,
+  package_version, start) with per-project defaults derived from the
+  existing config; unknown `[paf]` keys are errors. CLI overrides mirror
+  `pack` (`--name --version --exe --appid --category --description
+  --homepage --language --package-version`); `--force` writes into an
+  existing directory while leaving foreign files alone, without it an
+  existing output directory is a verification failure. Tree generation
+  verifies itself (appinfo.ini read-back, payload file count). Apps
+  that keep settings next to their exe work as-is; apps that write into
+  `%APPDATA%` still need the official PortableApps.com Launcher, which
+  is documented rather than imitated.
 
 - **Edge-case tests (`tests/edge_tests.rs`):** archive round-trips and
   on-disk extraction for paths beyond the 260-char MAX_PATH, a

@@ -265,6 +265,80 @@ Extracts the payload only — no registry writes, no shortcuts, no
 uninstaller, no `install.json`. This is the portable / run-once path
 for a project: unpack it anywhere and run the exe in place.
 
+## PortableApps.com Format: `paf-tree`
+
+```sh
+crimsoninstall paf-tree --manifest <project>/installer.toml \
+  --payload <project>/payload --out <AppNamePortable> \
+  [--name X --version Y --exe Z --appid A --category C --description D
+   --homepage U --language L --package-version X.Y.Z.W] [--force] [--json]
+```
+
+Generates a **PortableApps.com Format directory tree**, not a `.paf.exe`:
+
+```text
+<AppNamePortable>/
+  App/AppInfo/appinfo.ini       generated from installer.toml + [paf]
+  App/AppInfo/appicon.ico       copied from icon_file, when set (validated)
+  App/AppInfo/License.txt       copied from license_file, when it exists
+  App/<BaseAppName>/...         the payload, unmodified
+  Data/                         empty; where the app should write settings
+  help.html                     minimal, generated
+```
+
+The `.paf.exe` itself is an NSIS installer produced by the official
+PortableApps.com Installer — CrimsonInstall does not replace it. The
+tree it consumes is the deliverable here, and the PA.c Installer is
+scriptable from the command line:
+
+```sh
+PortableApps.comInstaller.exe <AppNamePortable>
+#   → <AppNamePortable>_<PackageVersion>.paf.exe
+```
+
+Name the output directory after the AppID — the PA.c Installer derives
+the `.paf.exe` filename from it.
+
+The `[paf]` section of `installer.toml` (all keys optional; unknown
+keys are errors) carries the PA.c-specific fields:
+
+```toml
+[paf]
+name = "SecondApp Portable"    # default: "<program_name> Portable"
+appid = "SecondAppPortable"    # default: "<program_name>Portable"; letters/digits/-/_ only
+base_app_name = "SecondApp"    # default: program_name; the App\<base> folder
+category = "Utilities"         # omitted when empty
+description = "Does things"    # default: tagline; omitted when empty
+homepage = "https://example.com"   # omitted when empty
+language = "Multilingual"      # default: Multilingual
+shareable = true               # [License] flags; all default to false — set them honestly
+open_source = true
+freeware = true
+commercial_use = true
+package_version = "2.5.0.0"    # default: version zero-padded to 4 numeric parts
+start = "App\\SecondApp\\SecondApp.bat"   # default: App\<base>\<exe_name>
+```
+
+Overrides from the CLI beat the `[paf]` section, and `--name`/`--version`/
+`--exe` change the underlying project config first (same override order
+as `pack`). `--force` writes into an existing directory, creating and
+overwriting CrimsonInstall's own files and leaving anything else there
+alone; without it, an existing output directory is a verification
+failure (exit 3).
+
+Two honest limits:
+
+- **Settings portability.** A real PAF app must keep its settings
+  inside `Data\`. Apps that already write settings next to their exe
+  work as-is (`Start` points straight at the payload exe). Apps that
+  write into `%APPDATA%` need the official PortableApps.com Launcher
+  (a separate NSIS-based tool); CrimsonInstall does not replace it.
+- **Verification is structural.** `paf-tree` verifies the tree it
+  wrote (appinfo.ini read-back, payload file count) on the build host.
+  Whether the result installs cleanly through the PA.c Installer and
+  shows up in the PA.c Platform menu is **Unverified** until run on a
+  real Windows PC with those tools.
+
 ## Worked example
 
 The repo carries a complete second project at `examples/second-project/`

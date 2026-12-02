@@ -12,6 +12,7 @@ pub mod cli;
 pub mod config;
 pub mod deflate;
 pub mod install;
+pub mod paf;
 pub mod peres;
 #[cfg(windows)]
 pub mod win;
@@ -396,7 +397,7 @@ impl fmt::Display for ConfigError {
 }
 impl std::error::Error for ConfigError {}
 
-fn strip_value(raw: &str) -> String {
+pub(crate) fn strip_value(raw: &str) -> String {
     let v = raw.trim();
     if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
         // Unescape the small set the serializer emits.
