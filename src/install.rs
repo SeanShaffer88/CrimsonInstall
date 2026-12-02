@@ -343,6 +343,12 @@ pub fn perform_install_full(
                 "file association {} -> {} (opens with {})",
                 a.extension, a.prog_id, a.target
             ));
+            for v in &a.verbs {
+                log.line(&format!(
+                    "context verb {} on {} ({}): {}",
+                    v.name, a.extension, a.prog_id, v.command
+                ));
+            }
         }
         if !plan.associations.is_empty() {
             platform::assoc_changed();

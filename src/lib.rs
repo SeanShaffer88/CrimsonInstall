@@ -181,6 +181,122 @@ impl FileAssociation {
     }
 }
 
+/// One `[[context_verb]]` entry, fully resolved (defaults applied,
+/// extension + name normalized). A verb adds a right-click menu entry
+/// to the ProgId of an already-declared `[[file_association]]`:
+/// `ProgId\shell\<name>` (default value = label, `Icon` value) plus
+/// `ProgId\shell\<name>\command`. The verb id `open` is reserved — it
+/// is the association's own verb. A verb marked `default` becomes the
+/// ProgId's default verb (double-click runs it instead of `open`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextVerb {
+    /// Normalized extension of the association this verb attaches to.
+    pub extension: String,
+    /// Verb id: `[A-Za-z0-9_-]`, never `open` (case-insensitive).
+    pub name: String,
+    /// Menu text, stored verbatim (a `&` marks the accelerator key).
+    pub label: String,
+    /// Payload-relative file the verb's command runs.
+    pub target: String,
+    /// Icon spec, `"<payload-relative file>,<index>"` before resolution.
+    pub icon: String,
+    /// Arguments appended after the quoted target path (default `"%1"`).
+    pub command_args: String,
+    /// True when this verb is the ProgId's default (double-click) verb.
+    pub is_default: bool,
+}
+
+/// Raw `[[context_verb]]` fields as written in `installer.toml`
+/// (empty string = unset). Resolved by [`ContextVerb::resolve`]
+/// against the association it attaches to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextVerbRaw {
+    pub extension: String,
+    pub name: String,
+    pub label: String,
+    pub target: String,
+    pub icon: String,
+    pub command_args: String,
+    pub is_default: bool,
+}
+
+/// Keep only verb-id-safe characters: `[A-Za-z0-9_-]`.
+pub fn sanitize_verb_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect()
+}
+
+impl ContextVerb {
+    /// Apply defaults + validation to raw section fields, resolved
+    /// against the association for the verb's extension. `label`
+    /// defaults to "Open with <ProgramName>", `target` to the
+    /// association's target, `icon` to "<target>,0", `command_args`
+    /// to `"%1"`.
+    pub fn resolve(
+        program_name: &str,
+        assoc: &FileAssociation,
+        raw: &ContextVerbRaw,
+    ) -> Result<Self, ConfigError> {
+        let extension = normalize_extension(&raw.extension)?;
+        if extension != assoc.extension {
+            return Err(ConfigError(format!(
+                "context_verb extension {extension} does not match association {}",
+                assoc.extension
+            )));
+        }
+        let name = sanitize_verb_name(raw.name.trim());
+        if name.is_empty() {
+            return Err(ConfigError(format!(
+                "bad context_verb name: {:?} (expected [A-Za-z0-9_-]+)",
+                raw.name
+            )));
+        }
+        if name.eq_ignore_ascii_case("open") {
+            return Err(ConfigError(
+                "context_verb name \"open\" is reserved: it is the association's own verb"
+                    .to_string(),
+            ));
+        }
+        let label = if raw.label.trim().is_empty() {
+            format!("Open with {program_name}")
+        } else {
+            // Stored verbatim: a "&" is the standard accelerator marker.
+            raw.label.trim().to_string()
+        };
+        let target = if raw.target.trim().is_empty() {
+            assoc.target.clone()
+        } else {
+            raw.target.trim().replace('\\', "/")
+        };
+        if target.is_empty() || target.contains("..") {
+            return Err(ConfigError(format!(
+                "bad context_verb target: {:?}",
+                raw.target
+            )));
+        }
+        let icon = if raw.icon.trim().is_empty() {
+            format!("{target},0")
+        } else {
+            raw.icon.trim().to_string()
+        };
+        let command_args = if raw.command_args.trim().is_empty() {
+            "\"%1\"".to_string()
+        } else {
+            raw.command_args.trim().to_string()
+        };
+        Ok(Self {
+            extension,
+            name,
+            label,
+            target,
+            icon,
+            command_args,
+            is_default: raw.is_default,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerConfig {
     pub program_name: String,
@@ -216,6 +332,8 @@ pub struct InstallerConfig {
     pub extra_shortcuts: Vec<ExtraShortcut>,
     // v0.4.0 addition.
     pub file_associations: Vec<FileAssociation>,
+    // v0.5.0 addition.
+    pub context_verbs: Vec<ContextVerb>,
 }
 
 impl InstallerConfig {
@@ -263,6 +381,7 @@ impl Default for InstallerConfig {
             compression: Compression::Store,
             extra_shortcuts: Vec::new(),
             file_associations: Vec::new(),
+            context_verbs: Vec::new(),
         }
     }
 }
@@ -303,14 +422,19 @@ fn strip_value(raw: &str) -> String {
 }
 
 /// Hand-written parser for the `installer.toml` subset: flat
-/// `key = value` lines plus repeated `[[extra_shortcut]]` and
-/// `[[file_association]]` sections. No external TOML crate, by design.
+/// `key = value` lines plus repeated `[[extra_shortcut]]`,
+/// `[[file_association]]` and `[[context_verb]]` sections. No external
+/// TOML crate, by design. Sections are collected first and resolved
+/// afterwards (associations, then verbs), so a `[[context_verb]]` may
+/// appear before the `[[file_association]]` it attaches to.
 pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
     let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut verbs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut in_extra = false;
     let mut in_assoc = false;
+    let mut in_verb = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -320,17 +444,27 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             extras.push(BTreeMap::new());
             in_extra = true;
             in_assoc = false;
+            in_verb = false;
             continue;
         }
         if line == "[[file_association]]" {
             assocs.push(BTreeMap::new());
             in_assoc = true;
             in_extra = false;
+            in_verb = false;
+            continue;
+        }
+        if line == "[[context_verb]]" {
+            verbs.push(BTreeMap::new());
+            in_verb = true;
+            in_extra = false;
+            in_assoc = false;
             continue;
         }
         if line.starts_with('[') {
             in_extra = false;
             in_assoc = false;
+            in_verb = false;
             continue;
         }
         let Some(eq) = line.find('=') else {
@@ -352,6 +486,10 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             }
         } else if in_assoc {
             if let Some(m) = assocs.last_mut() {
+                m.insert(key, value);
+            }
+        } else if in_verb {
+            if let Some(m) = verbs.last_mut() {
                 m.insert(key, value);
             }
         } else {
@@ -495,6 +633,81 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             )));
         }
         cfg.file_associations.push(assoc);
+    }
+    // Verbs resolve AFTER all associations are known, regardless of
+    // section order in the file. A verb naming an undeclared extension
+    // is a config error.
+    for m in &verbs {
+        let ext_raw = m.get("extension").cloned().unwrap_or_default();
+        if ext_raw.trim().is_empty() {
+            return Err(ConfigError(
+                "[[context_verb]] entry is missing extension".to_string(),
+            ));
+        }
+        let extension = normalize_extension(&ext_raw)?;
+        let Some(assoc) = cfg
+            .file_associations
+            .iter()
+            .find(|a| a.extension == extension)
+        else {
+            return Err(ConfigError(format!(
+                "context_verb extension {extension} has no matching [[file_association]]"
+            )));
+        };
+        let is_default = match m.get("default") {
+            None => false,
+            Some(v) if v == "true" => true,
+            Some(v) if v == "false" => false,
+            Some(v) => {
+                return Err(ConfigError(format!(
+                    "bad boolean for context_verb.default: {v}"
+                )))
+            }
+        };
+        let raw = ContextVerbRaw {
+            extension: ext_raw,
+            name: m.get("name").cloned().unwrap_or_default(),
+            label: m.get("label").cloned().unwrap_or_default(),
+            target: m.get("target").cloned().unwrap_or_default(),
+            icon: m.get("icon").cloned().unwrap_or_default(),
+            command_args: m.get("command_args").cloned().unwrap_or_default(),
+            is_default,
+        };
+        if raw.name.trim().is_empty() {
+            return Err(ConfigError(
+                "[[context_verb]] entry is missing name".to_string(),
+            ));
+        }
+        let verb = ContextVerb::resolve(&cfg.program_name, assoc, &raw)?;
+        // Verb ids are unique per ProgId (case-insensitive), and at
+        // most one verb per ProgId may be the default.
+        let siblings: Vec<&ContextVerb> = cfg
+            .context_verbs
+            .iter()
+            .filter(|v| {
+                cfg.file_associations
+                    .iter()
+                    .find(|a| a.extension == v.extension)
+                    .map(|a| a.prog_id.as_str())
+                    == Some(assoc.prog_id.as_str())
+            })
+            .collect();
+        if siblings
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(&verb.name))
+        {
+            return Err(ConfigError(format!(
+                "duplicate context_verb name {:?} for ProgId {}",
+                verb.name, assoc.prog_id
+            )));
+        }
+        if verb.is_default && siblings.iter().any(|v| v.is_default) {
+            return Err(ConfigError(format!(
+                "more than one default context_verb for ProgId {}",
+                assoc.prog_id
+            )));
+        }
+        cfg.context_verbs.push(verb);
     }
     if cfg.program_name.is_empty() {
         return Err(ConfigError("program_name must not be empty".to_string()));
@@ -748,16 +961,30 @@ fn json_bool(b: bool) -> &'static str {
 /// One association record as a JSON object (shared by `install.json`
 /// and the uninstall plan JSON).
 pub fn association_record_json(r: &AssociationRecord) -> String {
-    let prev = match &r.previous_default {
+    let nullable = |o: &Option<String>| match o {
         Some(p) => format!("\"{}\"", json_escape(p)),
         None => "null".to_string(),
     };
+    let verbs: Vec<String> = r
+        .verbs
+        .iter()
+        .map(|v| {
+            format!(
+                "{{\"name\": \"{}\", \"created\": {}, \"was_default\": {}}}",
+                json_escape(&v.name),
+                json_bool(v.created),
+                json_bool(v.was_default)
+            )
+        })
+        .collect();
     format!(
-        "{{\"extension\": \"{}\", \"prog_id\": \"{}\", \"previous_default\": {}, \"created_progid\": {}}}",
+        "{{\"extension\": \"{}\", \"prog_id\": \"{}\", \"previous_default\": {}, \"created_progid\": {}, \"previous_shell_default\": {}, \"verbs\": [{}]}}",
         json_escape(&r.extension),
         json_escape(&r.prog_id),
-        prev,
-        json_bool(r.created_progid)
+        nullable(&r.previous_default),
+        json_bool(r.created_progid),
+        nullable(&r.previous_shell_default),
+        verbs.join(", ")
     )
 }
 
@@ -890,7 +1117,20 @@ impl RegistryStore for MemoryRegistry {
         }
     }
     fn key_exists(&self, root: &str, key: &str) -> bool {
-        self.keys.contains(&(root.to_string(), key.to_string()))
+        // Like the real registry: a key also exists when it only has
+        // subkeys / values below it (e.g. `shell\edit` exists because
+        // `shell\edit\command` carries a value).
+        if self.keys.contains(&(root.to_string(), key.to_string())) {
+            return true;
+        }
+        let prefix = format!("{key}\\");
+        self.keys
+            .iter()
+            .any(|(r, k)| r == root && k.starts_with(&prefix))
+            || self
+                .values
+                .keys()
+                .any(|(r, k, _)| r == root && (k == key || k.starts_with(&prefix)))
     }
     fn set_value(&mut self, root: &str, key: &str, name: &str, value: &RegValue) {
         self.keys.insert((root.to_string(), key.to_string()));
@@ -914,6 +1154,20 @@ impl RegistryStore for MemoryRegistry {
 
 // ------------------------------------------------------- file associations
 
+/// A context verb resolved against a concrete install dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerbPlan {
+    /// Verb id (`ProgId\shell\<name>`).
+    pub name: String,
+    pub label: String,
+    /// Icon spec with the payload file expanded to its absolute path.
+    pub icon: String,
+    /// `"<abs target>" <command_args>`.
+    pub command: String,
+    /// True when this verb is the ProgId's default (double-click) verb.
+    pub is_default: bool,
+}
+
 /// An association resolved against a concrete install dir: absolute
 /// target, resolved icon spec and the full open command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -927,6 +1181,8 @@ pub struct AssociationPlan {
     pub icon: String,
     /// `"<abs target>" <command_args>`.
     pub command: String,
+    /// Right-click verbs declared for this association's ProgId.
+    pub verbs: Vec<VerbPlan>,
 }
 
 pub fn classes_ext_key(extension: &str) -> String {
@@ -979,6 +1235,21 @@ pub fn association_plans(cfg: &InstallerConfig, dir: &Path) -> Vec<AssociationPl
         .iter()
         .map(|a| {
             let target = abs_in_dir(dir, &a.target);
+            let verbs = cfg
+                .context_verbs
+                .iter()
+                .filter(|v| v.extension == a.extension)
+                .map(|v| {
+                    let vtarget = abs_in_dir(dir, &v.target);
+                    VerbPlan {
+                        name: v.name.clone(),
+                        label: v.label.clone(),
+                        command: format!("\"{vtarget}\" {}", v.command_args),
+                        icon: resolve_icon(&v.icon, dir),
+                        is_default: v.is_default,
+                    }
+                })
+                .collect();
             AssociationPlan {
                 extension: a.extension.clone(),
                 prog_id: a.prog_id.clone(),
@@ -986,6 +1257,7 @@ pub fn association_plans(cfg: &InstallerConfig, dir: &Path) -> Vec<AssociationPl
                 command: format!("\"{target}\" {}", a.command_args),
                 icon: resolve_icon(&a.icon, dir),
                 target,
+                verbs,
             }
         })
         .collect()
@@ -1019,12 +1291,25 @@ pub fn association_registry_writes(
             "",
             &p.command,
         ));
+        // Context verbs: ProgId\shell\<name> (label + Icon) and its
+        // command; a default verb also sets ProgId\shell's default
+        // value, which is what double-click dispatches to.
+        for v in &p.verbs {
+            let verb_key = format!("{pid_key}\\shell\\{}", v.name);
+            out.push(sz(verb_key.clone(), "", &v.label));
+            out.push(sz(verb_key.clone(), "Icon", &v.icon));
+            out.push(sz(format!("{verb_key}\\command"), "", &v.command));
+            if v.is_default {
+                out.push(sz(format!("{pid_key}\\shell"), "", &v.name));
+            }
+        }
     }
     out
 }
 
-/// Every association target must name a payload file. Checked at plan
-/// time (install) and at pack time, like other config errors.
+/// Every association target — and every context-verb target — must
+/// name a payload file. Checked at plan time (install) and at pack
+/// time, like other config errors.
 pub fn validate_association_targets(
     cfg: &InstallerConfig,
     payload_files: &[String],
@@ -1037,7 +1322,28 @@ pub fn validate_association_targets(
             ));
         }
     }
+    for v in &cfg.context_verbs {
+        if !payload_files.iter().any(|f| f == &v.target) {
+            return Err(format!(
+                "context_verb target {:?} (verb {:?} for {}) is not in the payload",
+                v.target, v.name, v.extension
+            ));
+        }
+    }
     Ok(())
+}
+
+/// What `install.json` records per context verb so uninstall can undo
+/// exactly what install did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerbRecord {
+    pub name: String,
+    /// True when the `shell\<name>` key did not exist before this
+    /// install (we created it, so uninstall may delete the tree even
+    /// if its content was edited afterwards).
+    pub created: bool,
+    /// True when this verb was installed as the ProgId's default verb.
+    pub was_default: bool,
 }
 
 /// What `install.json` records per association so uninstall can undo
@@ -1052,6 +1358,13 @@ pub struct AssociationRecord {
     /// True when the ProgId key did not exist before this install
     /// (we created it, so uninstall may delete the whole tree).
     pub created_progid: bool,
+    /// The ProgId `shell` key's default value before a default verb
+    /// of ours overwrote it (`None` = there was none, i.e. the
+    /// implicit `open`). Only meaningful when `verbs` contains a
+    /// `was_default` verb.
+    pub previous_shell_default: Option<String>,
+    /// Context verbs installed with this association.
+    pub verbs: Vec<VerbRecord>,
 }
 
 /// Capture the pre-install registry state for the config's
@@ -1069,6 +1382,7 @@ pub fn capture_association_records(
         .iter()
         .map(|a| {
             let cur = store.get_sz(root, &classes_ext_key(&a.extension), "");
+            let pid_key = classes_progid_key(&a.prog_id);
             let prior_match = prior
                 .iter()
                 .find(|r| r.extension == a.extension && r.prog_id == a.prog_id);
@@ -1076,16 +1390,66 @@ pub fn capture_association_records(
                 Some(p) if cur.as_deref() == Some(a.prog_id.as_str()) => p.previous_default.clone(),
                 _ => cur,
             };
-            let created_progid = if !store.key_exists(root, &classes_progid_key(&a.prog_id)) {
+            let created_progid = if !store.key_exists(root, &pid_key) {
                 true
             } else {
                 prior_match.map(|p| p.created_progid).unwrap_or(false)
+            };
+            // Context verbs: a verb key that already exists is ours
+            // when the prior record says so (upgrade) — never record
+            // our own verb as pre-existing.
+            let verbs: Vec<VerbRecord> = cfg
+                .context_verbs
+                .iter()
+                .filter(|v| v.extension == a.extension)
+                .map(|v| {
+                    let verb_key = format!("{pid_key}\\shell\\{}", v.name);
+                    let created = if !store.key_exists(root, &verb_key) {
+                        true
+                    } else {
+                        prior_match
+                            .and_then(|p| {
+                                p.verbs
+                                    .iter()
+                                    .find(|pv| pv.name.eq_ignore_ascii_case(&v.name))
+                            })
+                            .map(|pv| pv.created)
+                            .unwrap_or(false)
+                    };
+                    VerbRecord {
+                        name: v.name.clone(),
+                        created,
+                        was_default: v.is_default,
+                    }
+                })
+                .collect();
+            // The ProgId shell default, captured only when this
+            // install installs a default verb. Upgrade rule mirrors
+            // previous_default: when the current shell default is
+            // already OUR default verb, carry the ORIGINAL value.
+            let default_verb = cfg
+                .context_verbs
+                .iter()
+                .find(|v| v.extension == a.extension && v.is_default);
+            let previous_shell_default = match default_verb {
+                Some(dv) => {
+                    let cur_shell = store.get_sz(root, &format!("{pid_key}\\shell"), "");
+                    match prior_match {
+                        Some(p) if cur_shell.as_deref() == Some(dv.name.as_str()) => {
+                            p.previous_shell_default.clone()
+                        }
+                        _ => cur_shell,
+                    }
+                }
+                None => prior_match.and_then(|p| p.previous_shell_default.clone()),
             };
             AssociationRecord {
                 extension: a.extension.clone(),
                 prog_id: a.prog_id.clone(),
                 previous_default,
                 created_progid,
+                previous_shell_default,
+                verbs,
             }
         })
         .collect()
@@ -1101,21 +1465,48 @@ pub fn synth_association_records(
         .iter()
         .map(|a| {
             let p = prior.iter().find(|r| r.extension == a.extension);
+            let verbs: Vec<VerbRecord> = cfg
+                .context_verbs
+                .iter()
+                .filter(|v| v.extension == a.extension)
+                .map(|v| {
+                    let pv = p.and_then(|p| {
+                        p.verbs
+                            .iter()
+                            .find(|pv| pv.name.eq_ignore_ascii_case(&v.name))
+                    });
+                    VerbRecord {
+                        name: v.name.clone(),
+                        created: pv.map(|pv| pv.created).unwrap_or(true),
+                        was_default: v.is_default,
+                    }
+                })
+                .collect();
             AssociationRecord {
                 extension: a.extension.clone(),
                 prog_id: a.prog_id.clone(),
                 previous_default: p.and_then(|p| p.previous_default.clone()),
                 created_progid: p.map(|p| p.created_progid).unwrap_or(true),
+                previous_shell_default: p.and_then(|p| p.previous_shell_default.clone()),
+                verbs,
             }
         })
         .collect()
 }
 
 /// Undo associations at uninstall, carefully:
+/// - context verbs go first: each `shell\<name>` tree is removed when
+///   its current command still matches what we wrote (or is gone);
+///   a verb whose command someone changed since install is left alone
+///   and logged, whoever created it.
+///   When the removed verb was the ProgId's default, the recorded
+///   previous shell default is restored — but only while the current
+///   shell default is still our verb's name;
 /// - the OpenWithProgids value is always ours → removed;
 /// - the ProgId tree is removed only when we created it, or its current
 ///   content still matches what we wrote (recomputed from the config);
-///   otherwise it is left in place and logged;
+///   otherwise it is left in place and logged (verb cleanup above has
+///   already run, and must not error when the tree then goes);
 /// - the extension default is restored to the recorded previous value
 ///   (or our value deleted when there was none) — but only while the
 ///   current value is still ours; a default another program claimed
@@ -1134,10 +1525,75 @@ pub fn remove_associations(
     for rec in records {
         let ext_key = classes_ext_key(&rec.extension);
         let pid_key = classes_progid_key(&rec.prog_id);
-        store.delete_value(root, &format!("{ext_key}\\OpenWithProgids"), &rec.prog_id);
-        let expected = plans
+        let plan = plans
             .iter()
             .find(|p| p.prog_id == rec.prog_id && p.extension == rec.extension);
+        // Context verbs first (the ProgId handling below may delete
+        // the whole tree; verb cleanup must already have run — and a
+        // missing tree afterwards is fine, deletes are no-ops).
+        // Removal rule: the tree goes when its current command still
+        // matches what we wrote (or is gone entirely); a verb whose
+        // command a third party changed since install is left alone
+        // and logged, whoever created it. When the verb is no longer
+        // in the config (no expected command), `created` decides.
+        let mut removed_default_verb: Option<&VerbRecord> = None;
+        for vrec in &rec.verbs {
+            let verb_key = format!("{pid_key}\\shell\\{}", vrec.name);
+            let expected_cmd = plan
+                .and_then(|p| {
+                    p.verbs
+                        .iter()
+                        .find(|v| v.name.eq_ignore_ascii_case(&vrec.name))
+                })
+                .map(|v| v.command.as_str());
+            let cur_cmd = store.get_sz(root, &format!("{verb_key}\\command"), "");
+            let remove = match (&cur_cmd, expected_cmd) {
+                (Some(cur), Some(exp)) => cur.as_str() == exp,
+                (Some(_), None) => vrec.created,
+                (None, _) => true,
+            };
+            if remove {
+                store.delete_tree(root, &verb_key);
+                logs.push(format!(
+                    "removed context verb {} ({})",
+                    vrec.name, rec.extension
+                ));
+                if vrec.was_default {
+                    removed_default_verb = Some(vrec);
+                }
+            } else {
+                logs.push(format!(
+                    "left context verb {} ({}) in place: its command changed since install",
+                    vrec.name, rec.extension
+                ));
+            }
+        }
+        // Restore the ProgId's previous default verb when ours was
+        // removed and the shell default is still ours.
+        if let Some(dv) = removed_default_verb {
+            let shell_key = format!("{pid_key}\\shell");
+            let cur_shell = store.get_sz(root, &shell_key, "");
+            if cur_shell.as_deref() == Some(dv.name.as_str()) {
+                match &rec.previous_shell_default {
+                    Some(prev) => {
+                        store.set_value(root, &shell_key, "", &RegValue::Sz(prev.clone()));
+                        logs.push(format!("restored {} default verb to {prev}", rec.prog_id));
+                    }
+                    None => {
+                        store.delete_value(root, &shell_key, "");
+                        logs.push(format!("restored {} default verb to open", rec.prog_id));
+                    }
+                }
+            } else if cur_shell.is_some() {
+                logs.push(format!(
+                    "left {} default verb ({}) in place: changed since install",
+                    rec.prog_id,
+                    cur_shell.as_deref().unwrap_or("")
+                ));
+            }
+        }
+        store.delete_value(root, &format!("{ext_key}\\OpenWithProgids"), &rec.prog_id);
+        let expected = plan;
         let content_matches = match expected {
             Some(p) => {
                 store.get_sz(root, &pid_key, "").as_deref() == Some(p.description.as_str())
@@ -1421,14 +1877,29 @@ pub fn install_plan_json(plan: &InstallPlan) -> String {
         .associations
         .iter()
         .map(|a| {
+            let verbs: Vec<String> = a
+                .verbs
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{{\"name\":\"{}\",\"label\":\"{}\",\"icon\":\"{}\",\"command\":\"{}\",\"default\":{}}}",
+                        json_escape(&v.name),
+                        json_escape(&v.label),
+                        json_escape(&v.icon),
+                        json_escape(&v.command),
+                        json_bool(v.is_default)
+                    )
+                })
+                .collect();
             format!(
-                "{{\"extension\":\"{}\",\"prog_id\":\"{}\",\"description\":\"{}\",\"target\":\"{}\",\"icon\":\"{}\",\"command\":\"{}\"}}",
+                "{{\"extension\":\"{}\",\"prog_id\":\"{}\",\"description\":\"{}\",\"target\":\"{}\",\"icon\":\"{}\",\"command\":\"{}\",\"verbs\":[{}]}}",
                 json_escape(&a.extension),
                 json_escape(&a.prog_id),
                 json_escape(&a.description),
                 json_escape(&a.target),
                 json_escape(&a.icon),
-                json_escape(&a.command)
+                json_escape(&a.command),
+                verbs.join(",")
             )
         })
         .collect();
@@ -1498,6 +1969,74 @@ pub struct InstalledRecord {
     pub associations: Vec<AssociationRecord>,
 }
 
+/// A string-or-null field of one of our JSON objects.
+fn json_nullable_string(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = obj.find(&needle)?;
+    let rest = obj[at + needle.len()..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
+    if rest.starts_with('"') {
+        json_string_field(obj, key)
+    } else {
+        None
+    }
+}
+
+/// Parse the `verbs` array of objects out of one association object.
+fn json_verb_records(obj: &str) -> Vec<VerbRecord> {
+    let Some(at) = obj.find("\"verbs\"") else {
+        return Vec::new();
+    };
+    let region = &obj[at..];
+    let Some(open) = region.find('[') else {
+        return Vec::new();
+    };
+    let region = &region[open + 1..];
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, c) in region.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        let vobj = &region[s..=i];
+                        if let Some(name) = json_string_field(vobj, "name") {
+                            out.push(VerbRecord {
+                                name,
+                                created: json_bool_field(vobj, "created"),
+                                was_default: json_bool_field(vobj, "was_default"),
+                            });
+                        }
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parse the `associations` array of objects out of install.json.
 fn json_association_records(text: &str) -> Vec<AssociationRecord> {
     let Some(at) = text.find("\"associations\"") else {
@@ -1543,24 +2082,17 @@ fn json_association_records(text: &str) -> Vec<AssociationRecord> {
                         ) else {
                             continue;
                         };
-                        // previous_default is a string or JSON null.
-                        let previous_default = match obj.find("\"previous_default\"") {
-                            Some(p) => {
-                                let rest =
-                                    obj[p + 18..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
-                                if rest.starts_with('"') {
-                                    json_string_field(obj, "previous_default")
-                                } else {
-                                    None
-                                }
-                            }
-                            None => None,
-                        };
                         out.push(AssociationRecord {
                             extension,
                             prog_id,
-                            previous_default,
+                            // previous_* are strings or JSON null.
+                            previous_default: json_nullable_string(obj, "previous_default"),
                             created_progid: json_bool_field(obj, "created_progid"),
+                            previous_shell_default: json_nullable_string(
+                                obj,
+                                "previous_shell_default",
+                            ),
+                            verbs: json_verb_records(obj),
                         });
                     }
                 }
@@ -1757,6 +2289,17 @@ pub fn build_uninstall_plan(
                     prog_id: a.prog_id.clone(),
                     previous_default: None,
                     created_progid: false,
+                    previous_shell_default: None,
+                    verbs: cfg
+                        .context_verbs
+                        .iter()
+                        .filter(|v| v.extension == a.extension)
+                        .map(|v| VerbRecord {
+                            name: v.name.clone(),
+                            created: false,
+                            was_default: v.is_default,
+                        })
+                        .collect(),
                 })
                 .collect(),
             has_record: false,
@@ -1803,6 +2346,24 @@ pub fn uninstall_plan_text(plan: &UninstallPlan) -> String {
                 "  - File association {} ({})\n",
                 a.extension, a.prog_id
             )),
+        }
+        for v in &a.verbs {
+            s.push_str(&format!(
+                "  - Right-click verb \"{}\" on {} ({})\n",
+                v.name, a.extension, a.prog_id
+            ));
+            if v.was_default {
+                match &a.previous_shell_default {
+                    Some(prev) => s.push_str(&format!(
+                        "  - The default verb for {} will be restored to \"{}\"\n",
+                        a.prog_id, prev
+                    )),
+                    None => s.push_str(&format!(
+                        "  - The default verb for {} will be restored to \"open\"\n",
+                        a.prog_id
+                    )),
+                }
+            }
         }
     }
     s.push_str("\nWill NOT be removed:\n  - Anything outside the install folder\n  - Your documents, settings, or data stored elsewhere\n");

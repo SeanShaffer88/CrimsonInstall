@@ -420,6 +420,7 @@ mod gui {
     const ID_VIEW_LOG: i32 = 307;
     const ID_COPY_LOG: i32 = 308;
     const ID_ASSOC: i32 = 211;
+    const ID_VERBS: i32 = 212;
     const ID_WARN_TEXT: i32 = 500;
     const ID_WARN_OVERWRITE: i32 = 501;
     const ID_WARN_ABORT: i32 = 502;
@@ -976,13 +977,37 @@ mod gui {
         } else {
             st.view2.push(assoc_line);
         }
+        // Context verbs are likewise config-declared: a second static
+        // line lists them ("Right-click: Edit (.sax)"); the buttons
+        // move down to make room when it is shown. The label's "&"
+        // accelerator marker is a registry-side detail — stripped here.
+        let verb_text = if cfg.context_verbs.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = cfg
+                .context_verbs
+                .iter()
+                .map(|v| format!("{} ({})", v.label.replace('&', ""), v.extension))
+                .collect();
+            format!("Right-click: {}", items.join(", "))
+        };
+        let verb_line = make_control(
+            hwnd, "STATIC", &verb_text, 0, 40, 338, 460, 22, ID_VERBS, hinst,
+        );
+        set_font(verb_line, body_font);
+        if verb_text.is_empty() {
+            ShowWindow(verb_line, SW_HIDE);
+        } else {
+            st.view2.push(verb_line);
+        }
+        let btn_y = if verb_text.is_empty() { 338 } else { 366 };
         let back = make_control(
             hwnd,
             "BUTTON",
             "Back",
             BS_OWNERDRAW as u32,
             40,
-            338,
+            btn_y,
             120,
             44,
             ID_BACK,
@@ -994,7 +1019,7 @@ mod gui {
             "Install",
             (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
             320,
-            338,
+            btn_y,
             180,
             44,
             ID_INSTALL,

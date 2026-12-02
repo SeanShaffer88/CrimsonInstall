@@ -149,7 +149,8 @@ fn toml_string(s: &str) -> String {
 
 /// Serialize a config back to `installer.toml` text. The hand-written
 /// parser reads this format; the round-trip is tested (all fields,
-/// including `[[extra_shortcut]]` and `[[file_association]]` blocks).
+/// including `[[extra_shortcut]]`, `[[file_association]]` and
+/// `[[context_verb]]` blocks).
 pub fn serialize_config(cfg: &InstallerConfig) -> String {
     let mut s = format!(
         "# Serialized by `crimsoninstall pack` — final merged configuration.\nprogram_name = {}\nversion = {}\ntagline = {}\nexe_name = {}\npublisher = {}\nlicense_file = {}\ndefault_scope = {}\nshow_autostart = {}\nshow_tray = {}\nshow_minimized = {}\nbuilt_by = {}\nwindow_title = {}\nicon_file = {}\ninstall_dir_name = {}\ndefault_desktop = {}\ndefault_start_menu = {}\ndefault_autostart = {}\ndefault_tray = {}\ndefault_minimized = {}\nmin_windows_build = {}\nsuccess_message = {}\nfailure_message = {}\ncompression = {}\n",
@@ -195,6 +196,18 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
             toml_string(&a.target),
             toml_string(&a.icon),
             toml_string(&a.command_args),
+        ));
+    }
+    for v in &cfg.context_verbs {
+        s.push_str(&format!(
+            "[[context_verb]]\nextension = {}\nname = {}\nlabel = {}\ntarget = {}\nicon = {}\ncommand_args = {}\ndefault = {}\n",
+            toml_string(&v.extension),
+            toml_string(&v.name),
+            toml_string(&v.label),
+            toml_string(&v.target),
+            toml_string(&v.icon),
+            toml_string(&v.command_args),
+            v.is_default,
         ));
     }
     s

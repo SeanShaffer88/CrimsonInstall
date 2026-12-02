@@ -41,6 +41,47 @@ pub fn active() -> &'static ActiveSource {
 }
 
 pub fn installer_config() -> InstallerConfig {
+    let file_associations: Vec<crate::FileAssociation> = FILE_ASSOCIATIONS
+        .iter()
+        .filter_map(|(ext, prog_id, desc, target, icon, args)| {
+            crate::FileAssociation::resolve(
+                PROGRAM_NAME,
+                EXE_NAME,
+                &crate::FileAssociationRaw {
+                    extension: ext.to_string(),
+                    prog_id: prog_id.to_string(),
+                    description: desc.to_string(),
+                    target: target.to_string(),
+                    icon: icon.to_string(),
+                    command_args: args.to_string(),
+                },
+            )
+            .ok()
+        })
+        .collect();
+    let context_verbs: Vec<crate::ContextVerb> = CONTEXT_VERBS
+        .iter()
+        .filter_map(|(ext, name, label, target, icon, args, is_default)| {
+            let extension = crate::normalize_extension(ext).ok()?;
+            let assoc = file_associations
+                .iter()
+                .find(|a| a.extension == extension)?;
+            crate::ContextVerb::resolve(
+                PROGRAM_NAME,
+                assoc,
+                &crate::ContextVerbRaw {
+                    extension: ext.to_string(),
+                    name: name.to_string(),
+                    label: label.to_string(),
+                    target: target.to_string(),
+                    icon: icon.to_string(),
+                    command_args: args.to_string(),
+                    is_default: *is_default,
+                },
+            )
+            .ok()
+        })
+        .collect();
     InstallerConfig {
         program_name: PROGRAM_NAME.to_string(),
         version: VERSION.to_string(),
@@ -74,23 +115,7 @@ pub fn installer_config() -> InstallerConfig {
                 start_menu: *start_menu,
             })
             .collect(),
-        file_associations: FILE_ASSOCIATIONS
-            .iter()
-            .filter_map(|(ext, prog_id, desc, target, icon, args)| {
-                crate::FileAssociation::resolve(
-                    PROGRAM_NAME,
-                    EXE_NAME,
-                    &crate::FileAssociationRaw {
-                        extension: ext.to_string(),
-                        prog_id: prog_id.to_string(),
-                        description: desc.to_string(),
-                        target: target.to_string(),
-                        icon: icon.to_string(),
-                        command_args: args.to_string(),
-                    },
-                )
-                .ok()
-            })
-            .collect(),
+        file_associations,
+        context_verbs,
     }
 }
