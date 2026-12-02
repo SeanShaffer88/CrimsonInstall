@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.7.0
+# QUALITY.md — CrimsonInstall v0.8.0
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -27,12 +27,54 @@ Unverified; nothing here inflates past the evidence.
 | Context verbs (config, plan, capture/removal logic) | Verified (host) | Parser tests (defaults incl. target inheriting the association's target, order-independent resolution, unknown-extension / reserved-`open` / duplicate / two-defaults rejection, serializer round-trip); plan tests assert the `shell\<verb>` label/Icon/command writes under HKCU and HKLM and the shell-default write for a default verb; install/uninstall post-conditions run against the in-memory `RegistryStore` model: verb keys registered, previous shell default captured in `install.json` and restored, pre-existing and third-party-changed verbs left alone, upgrade carries the original previous shell default; pack rejects a verb target missing from the payload, and a packed project installs its verbs identically |
 | File associations + context verbs on a real PC (registration, Open With listing, right-click menu, Explorer refresh, restore) | Verified | SEAN's field verification run on a real Windows PC (per the run-sheet's Run 5): registration, Open With listing, right-click menus, and restore-on-uninstall all behaved as designed. The documented platform limit stands: Windows 10/11's hash-protected `UserChoice` governs the default handler and cannot be set programmatically — registration + Open With listing is what the installer controls |
 | Packed exe on Windows | Verified | Packed installers were run on a real Windows PC in SEAN's field verification: GUI, install, and uninstall from a packed exe behaved as designed |
-| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.7.0, all green (110 host tests) |
+| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.8.0, all green (124 host tests) |
 | Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` present with icon + manifest + VERSIONINFO whose strings match `installer.toml` (checked in the gate) |
 | GUI rendering on a real PC | Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01 (the white-label-box defect was fixed in v0.1.1). SEAN's field verification run confirmed the fix and exercised every later GUI addition on a real PC: license view, warning view, Cancel + rollback, result buttons, and the v0.7.0 "Associate file types" checkbox |
 | Actual install / shortcuts / Run key / Apps & Features on a real PC | Verified | SEAN's field verification run executed the run-sheet (`docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1`): COM shortcut creation, the Run key, and the Apps & Features entry all checked out on his PC |
 | UAC elevation flow | Verified | Live prompt/accept observed in SEAN's field verification: system-scope install from a non-elevated process relaunches elevated and completes |
 | Uninstall on a real PC (incl. self-delete scheduling) | Verified | Field-observed in SEAN's verification run: registry/shortcut removal and the reboot-scheduled self-delete behaved as designed |
+
+## Wine 11.23 verification run (2026-12-02, v0.8.0)
+
+With no Windows machine available, the **released** `CrimsonInstall-v0.8.0-x64-Setup.exe`
+(SHA-256 `1dfdcda8…449cbc5`, matching the release's SHA256SUMS.txt) was exercised end to
+end under Wine 11.23 (win64, Kron4ek build) in a real `WINEPREFIX`. This is a full Windows
+API surface — real registry (`HKCU`), real COM `IShellLinkW` shortcut creation, real PE
+loading — but it is **not bare metal**: GUI rendering was not exercised (no display in the
+sandbox), and Wine does not process `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` at
+`wineboot`, so the post-uninstall self-delete remains a real-PC-only check.
+
+| Check | Result |
+|---|---|
+| `--version`, `--help`, `--dry-run --json` (3 files planned) | Pass |
+| Install (silent, per-user): 3 payload files, `install.json` correct (installer_version 0.8.0), `Uninstall.exe` self-copy (631,296 B) | Pass |
+| Registry: HKCU uninstall entry complete (DisplayName, DisplayVersion, UninstallString, DisplayIcon, NoModify/NoRepair, Publisher, InstallLocation); HKCU `Run` entry for autostart | Pass |
+| Shortcuts: Start Menu + Desktop `.lnk` created via COM `IShellLinkW` under Wine | Pass |
+| `--verify --json`: 11 passed / 0 failed (CRC on all files, registry, Run entry, both shortcuts) | Pass |
+| Tamper (overwrite + delete) → `--verify` fails with 2 precise failures | Pass |
+| `--repair` restores both files byte-exact; downgrade guard skipped in repair mode; foreign target still refused | Pass |
+| Downgrade guard: forged newer `install.json` refused with the exact message; `--force` proceeds | Pass |
+| Uninstall: `ok:true`, registry/Run/shortcuts removed, only `Uninstall.exe` left (documented reboot-pending state) | Pass |
+| `--clean`: same removal path, all post-conditions met | Pass |
+| Embedded portable `--extract --to`: 3 payload files, no registry/uninstaller side effects | Pass |
+| `pack`: second project (deflate, associations, verbs, extra shortcut) packed from the released exe as stub; VERSIONINFO stamped (`icon:false` without `icon_file`) | Pass |
+| `inspect` packed exe: `bundle:true`, crc_ok, stamped VERSIONINFO strings, icon sizes | Pass |
+| `extract` packed exe: payload byte-identical to source (md5-verified) | Pass |
+| `strip` → `pack` (same `--out` name): byte-identical reproduction (idempotence confirmed live); different `--out` name differs only in the stamped `OriginalFilename` | Pass |
+| `hash` subcommand: output matches host `sha256sum` exactly | Pass |
+| Packed SecondApp install: 13/13 `--verify` checks incl. association checks | Pass |
+| Associations under HKCU `Software\Classes`: `.sap` default, `OpenWithProgids`, ProgId description + `DefaultIcon` + `shell\open\command`, `shell\print` verb + command | Pass |
+| Packed SecondApp tamper/repair, uninstall: ProgId tree, `.sap` key, verb keys and uninstall entry all removed; session log records "removed context verb print (.sap)" / "removed file association .sap" | Pass |
+| `paf-tree`: full PAF tree (appinfo.ini with correct fallbacks — Name/AppID/PackageVersion 3.1.0.0/Start, License flags defaulting false, help.html, `App\<Prog>\` payload); `--json` reports `invoked:false` | Pass |
+| Session logs written to `%TEMP%\<Prog>-install.log` (names/lengths only) | Pass |
+| Full test suite as Windows binaries: `cargo test --target x86_64-pc-windows-gnullvm` (llvm-mingw 23.1.6) executed under Wine — **124 passed, 0 failed** | Pass |
+| GUI rendering (no display in sandbox) | Not exercised |
+| Post-uninstall reboot self-delete (`MoveFileEx` processing) | Wine-gray-zone: `wineboot` did not process the pending rename; pre-reboot state matches docs. Real-PC check from SEAN's field run still stands |
+| `paf-tree --invoke-installer` (official PA.c Installer) | Not exercised: the official installer is not available in the sandbox |
+
+Method notes: wine prefix at a user prefix (`WINEPREFIX`), all paths per-user; the FreeType
+warning on Wine's stderr is cosmetic (GUI font loading only). No toolchain config was
+committed for the gnullvm test run — it was provided purely via environment variables.
 
 ## Known limitations
 
