@@ -2,29 +2,6 @@
 
 ## [Unreleased]
 
-- **Repair mode (`--repair`):** re-extracts the payload over an
-  existing install of ours without the uninstall round-trip — for
-  restoring a damaged or tampered install folder. Repair skips the
-  v0.7.0 downgrade guard (the payload is restored as-is, version
-  history is irrelevant) but keeps every other guard: a foreign
-  target is still refused, registry/shortcut/association handling
-  and the uninstall key are re-asserted as in a normal install, and
-  a fresh target behaves exactly like `--install`.
-
-- **Dynamic-Huffman DEFLATE encoder:** the encoder now builds a
-  dynamic Huffman block from the payload's actual symbol frequencies
-  (length-limited tree construction, canonical codes, RFC 1951
-  16/17/18 run-length coding of code lengths), serializes both a
-  fixed-Huffman and a dynamic-Huffman block, and keeps the smaller
-  one. Skewed payloads that the fixed table handled poorly now
-  compress as well as mid-level zlib; matching stays greedy chain-1
-  LZ77 with a 32 KB window and the archive format is unchanged.
-  Rust-encoded output is cross-checked against Python zlib in the
-  tests and was verified against `zlib.decompress` on skewed text,
-  long zero runs, all 256 byte values, Fibonacci-frequency data
-  (exercising the 15-bit length limit), 100 KB of random data, and
-  empty/tiny inputs during development.
-
 - **CI runs the full documented gate.** `ci.yml` previously ran only
   the host side, so a commit could pass CI and still break the
   release target. CI now also runs clippy and the release build for
@@ -43,6 +20,14 @@
   trusted channel or verify `SHA256SUMS.txt` out-of-band. This
   changelog's v0.7.0 section was also retitled (it had been left
   under Unreleased).
+- **Releases are tag-only from now on.** Pushing a version tag is
+  the whole release process: CI builds the assets and creates the
+  release, titled `CrimsonInstall v<version>` with this version's
+  changelog section as the notes (the workflow fails if the section
+  is missing). Nothing is uploaded by hand — at v0.7.1 the workflow
+  rebuilt and replaced the hand-uploaded assets after the fact,
+  which changed the shipped packager's hash and broke a downstream
+  pin that had been verified against the hand-built file.
 
 ## [0.7.1] - 2026-12-02
 
