@@ -1,0 +1,405 @@
+//! Windows platform helpers (windows-sys only): known folders, IShellLink
+//! shortcut creation via COM vtables, registry (Run key + Apps & Features),
+//! elevation check, ShellExecute helpers. No `unwrap`/`expect` in this file.
+
+#![cfg(windows)]
+
+use crate::{InstallerConfig, Scope};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath,
+    ShellExecuteW,
+};
+
+// windows-sys ships functions and constants but no COM interface method
+// tables, so IShellLinkW / IPersistFile are hand-rolled vtables here (the
+// same pattern SEAN's ChatJimmy Tray uses for Direct2D/DirectWrite).
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+type ComPtr = *mut c_void;
+type FnQueryInterface = unsafe extern "system" fn(ComPtr, *const GUID, *mut ComPtr) -> HRESULT;
+type FnAddRef = unsafe extern "system" fn(ComPtr) -> u32;
+type FnRelease = unsafe extern "system" fn(ComPtr) -> u32;
+type FnSetPath = unsafe extern "system" fn(ComPtr, PCWSTR) -> HRESULT;
+type FnSave = unsafe extern "system" fn(ComPtr, PCWSTR, i32) -> HRESULT;
+
+#[repr(C)]
+struct IShellLinkWVtbl {
+    query_interface: FnQueryInterface,
+    add_ref: FnAddRef,
+    release: FnRelease,
+    get_path: unsafe extern "system" fn(ComPtr, PWSTR, i32, *mut c_void, u32) -> HRESULT,
+    get_id_list: unsafe extern "system" fn(ComPtr, *mut *mut c_void) -> HRESULT,
+    set_id_list: unsafe extern "system" fn(ComPtr, *const c_void) -> HRESULT,
+    get_description: unsafe extern "system" fn(ComPtr, PWSTR, i32) -> HRESULT,
+    set_description: FnSetPath,
+    get_working_directory: unsafe extern "system" fn(ComPtr, PWSTR, i32) -> HRESULT,
+    set_working_directory: FnSetPath,
+    get_arguments: unsafe extern "system" fn(ComPtr, PWSTR, i32) -> HRESULT,
+    set_arguments: FnSetPath,
+    get_hotkey: unsafe extern "system" fn(ComPtr, *mut u16) -> HRESULT,
+    set_hotkey: unsafe extern "system" fn(ComPtr, u16) -> HRESULT,
+    get_show_cmd: unsafe extern "system" fn(ComPtr, *mut i32) -> HRESULT,
+    set_show_cmd: unsafe extern "system" fn(ComPtr, i32) -> HRESULT,
+    get_icon_location: unsafe extern "system" fn(ComPtr, PWSTR, i32, *mut i32) -> HRESULT,
+    set_icon_location: unsafe extern "system" fn(ComPtr, PCWSTR, i32) -> HRESULT,
+    set_relative_path: unsafe extern "system" fn(ComPtr, PCWSTR, u32) -> HRESULT,
+    resolve: unsafe extern "system" fn(ComPtr, HWND, u32) -> HRESULT,
+    set_path: FnSetPath,
+}
+
+#[repr(C)]
+struct IPersistFileVtbl {
+    query_interface: FnQueryInterface,
+    add_ref: FnAddRef,
+    release: FnRelease,
+    get_class_id: unsafe extern "system" fn(ComPtr, *mut GUID) -> HRESULT,
+    is_dirty: unsafe extern "system" fn(ComPtr) -> HRESULT,
+    load: unsafe extern "system" fn(ComPtr, PCWSTR, u32) -> HRESULT,
+    save: FnSave,
+    save_completed: unsafe extern "system" fn(ComPtr, PCWSTR) -> HRESULT,
+    get_cur_file: unsafe extern "system" fn(ComPtr, *mut PWSTR) -> HRESULT,
+}
+
+#[repr(C)]
+struct ComObject {
+    lp_vtbl: *const c_void,
+}
+
+pub const FOLDERID_DESKTOP: u8 = 0;
+pub const FOLDERID_PROGRAMS: u8 = 1;
+pub const FOLDERID_COMMON_PROGRAMS: u8 = 2;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+pub fn wide_path(p: &Path) -> Vec<u16> {
+    wide(&p.to_string_lossy())
+}
+
+pub fn known_folder_path(which: u8) -> Option<PathBuf> {
+    let id: &GUID = match which {
+        FOLDERID_DESKTOP => &FOLDERID_Desktop,
+        FOLDERID_COMMON_PROGRAMS => &FOLDERID_CommonPrograms,
+        _ => &FOLDERID_Programs,
+    };
+    unsafe {
+        let mut out: PWSTR = std::ptr::null_mut();
+        let hr: HRESULT = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut out);
+        if hr < 0 || out.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(out, len);
+        let s = String::from_utf16_lossy(slice);
+        CoTaskMemFree(out as *const c_void);
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Create a `.lnk` shortcut via IShellLinkW + IPersistFile COM vtables.
+pub fn create_shortcut(
+    link_path: &Path,
+    target: &Path,
+    workdir: &Path,
+    description: &str,
+) -> std::io::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut link: ComPtr = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut link as *mut ComPtr,
+        );
+        if hr < 0 || link.is_null() {
+            return Err(std::io::Error::from_raw_os_error(hr));
+        }
+        let vtbl = &*((*(link as *const ComObject)).lp_vtbl as *const IShellLinkWVtbl);
+        let target_w = wide_path(target);
+        let work_w = wide_path(workdir);
+        let desc_w = wide(description);
+        (vtbl.set_path)(link, target_w.as_ptr());
+        (vtbl.set_working_directory)(link, work_w.as_ptr());
+        if !description.is_empty() {
+            (vtbl.set_description)(link, desc_w.as_ptr());
+        }
+        // QueryInterface -> IPersistFile, then Save.
+        let mut persist: ComPtr = std::ptr::null_mut();
+        let qi = (vtbl.query_interface)(link, &IID_IPERSIST_FILE, &mut persist);
+        let result = if qi >= 0 && !persist.is_null() {
+            let link_w = wide_path(link_path);
+            let pv = &*((*(persist as *const ComObject)).lp_vtbl as *const IPersistFileVtbl);
+            let save_hr = (pv.save)(persist, link_w.as_ptr(), 1);
+            (pv.release)(persist);
+            save_hr
+        } else {
+            qi
+        };
+        (vtbl.release)(link);
+        if result < 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+        Ok(())
+    }
+}
+
+fn set_sz(key_path: &str, root: HKEY, name: &str, value: &str) -> std::io::Result<()> {
+    unsafe {
+        let path_w = wide(key_path);
+        let mut key: HKEY = std::ptr::null_mut();
+        let st = RegCreateKeyExW(
+            root,
+            path_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        );
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        let name_w = wide(name);
+        let val_w = wide(value);
+        let bytes = std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2);
+        let st2 = RegSetValueExW(
+            key,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        RegCloseKey(key);
+        if st2 != 0 {
+            return Err(std::io::Error::from_raw_os_error(st2 as i32));
+        }
+        Ok(())
+    }
+}
+
+fn set_dword(key_path: &str, root: HKEY, name: &str, value: u32) -> std::io::Result<()> {
+    unsafe {
+        let path_w = wide(key_path);
+        let mut key: HKEY = std::ptr::null_mut();
+        let st = RegCreateKeyExW(
+            root,
+            path_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        );
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        let name_w = wide(name);
+        let bytes = value.to_le_bytes();
+        let st2 = RegSetValueExW(
+            key,
+            name_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        RegCloseKey(key);
+        if st2 != 0 {
+            return Err(std::io::Error::from_raw_os_error(st2 as i32));
+        }
+        Ok(())
+    }
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+pub fn set_run_value(program: &str, exe: &Path, minimized: bool) -> std::io::Result<()> {
+    let val = if minimized {
+        format!("\"{}\" --minimized", exe.to_string_lossy())
+    } else {
+        format!("\"{}\"", exe.to_string_lossy())
+    };
+    set_sz(RUN_KEY, HKEY_CURRENT_USER, program, &val)
+}
+
+pub fn delete_run_value(program: &str) -> std::io::Result<()> {
+    unsafe {
+        let path_w = wide(RUN_KEY);
+        let mut key: HKEY = std::ptr::null_mut();
+        let st = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        );
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        let name_w = wide(program);
+        let st2 = RegDeleteValueW(key, name_w.as_ptr());
+        RegCloseKey(key);
+        if st2 != 0 {
+            return Err(std::io::Error::from_raw_os_error(st2 as i32));
+        }
+        Ok(())
+    }
+}
+
+fn uninstall_key(cfg: &InstallerConfig) -> String {
+    format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+        cfg.program_name
+    )
+}
+
+pub fn register_uninstall(cfg: &InstallerConfig, scope: Scope, dir: &Path) -> std::io::Result<()> {
+    let root = if scope == Scope::System {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    let key = uninstall_key(cfg);
+    set_sz(&key, root, "DisplayName", &cfg.program_name)?;
+    set_sz(&key, root, "DisplayVersion", &cfg.version)?;
+    set_sz(&key, root, "Publisher", &cfg.publisher)?;
+    set_sz(&key, root, "InstallLocation", &dir.to_string_lossy())?;
+    set_sz(
+        &key,
+        root,
+        "DisplayIcon",
+        &dir.join(&cfg.exe_name).to_string_lossy(),
+    )?;
+    set_sz(
+        &key,
+        root,
+        "UninstallString",
+        &format!(
+            "\"{}\" --uninstall",
+            dir.join("Uninstall.exe").to_string_lossy()
+        ),
+    )?;
+    set_dword(&key, root, "NoModify", 1)?;
+    set_dword(&key, root, "NoRepair", 1)?;
+    Ok(())
+}
+
+pub fn unregister_uninstall(cfg: &InstallerConfig, scope: Scope) -> std::io::Result<()> {
+    let root = if scope == Scope::System {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    let key_w = wide(&uninstall_key(cfg));
+    unsafe {
+        let st = RegDeleteKeyW(root, key_w.as_ptr());
+        if st != 0 {
+            return Err(std::io::Error::from_raw_os_error(st as i32));
+        }
+        Ok(())
+    }
+}
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// ShellExecuteW wrapper. `verb` is "open" or "runas".
+pub fn shell_execute(verb: &str, file: &Path, params: &str) -> bool {
+    unsafe {
+        let verb_w = wide(verb);
+        let file_w = wide_path(file);
+        let params_w = wide(params);
+        let r = ShellExecuteW(
+            std::ptr::null_mut::<HWND>() as HWND,
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params_w.as_ptr()
+            },
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+        (r as isize) > 32
+    }
+}
+
+pub fn relaunch_elevated(params: &str) -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => shell_execute("runas", &exe, params),
+        Err(_) => false,
+    }
+}
+
+pub fn open_with_default_app(file: &Path) -> bool {
+    shell_execute("open", file, "")
+}
+
+/// Schedule a file for deletion at next reboot (used for Uninstall.exe,
+/// which cannot delete itself while running).
+pub fn schedule_self_delete(file: &Path) {
+    unsafe {
+        let w = wide_path(file);
+        // MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
+        let _ = MoveFileExW(w.as_ptr(), std::ptr::null::<u16>(), 0x4);
+    }
+}
+
+pub fn null_hinstance() -> HINSTANCE {
+    std::ptr::null_mut()
+}
+
+pub fn pcw(s: &[u16]) -> PCWSTR {
+    s.as_ptr()
+}
