@@ -18,6 +18,10 @@ exercise different code paths and different registry roots.
 - The installer under test: `dist/CrimsonInstall-v<ver>-x64-Setup.exe`
   (SampleApp demo) and/or a packed project exe.
 - Optional but recommended: `scripts/field-verify.ps1` from this repo.
+  Pass `-Installer <path to the Setup exe under test>` so the
+  post-condition core comes from the installer's built-in `--verify`
+  (files + CRC against the embedded payload); without it the script
+  falls back to existence-level manual checks.
 
 ## Run 1 — per-user install (Account A, standard user)
 
@@ -48,7 +52,7 @@ exercise different code paths and different registry roots.
    set) and the buttons **Launch now**, **Open install folder**,
    **View log**, **Close**.
 5. Post-condition checks (or run the script):
-   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope user`
+   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope user -Installer <Setup-exe>`
    **Expected:** every line PASS — payload files present, `install.json`
    matches the choices made (scope, shortcuts, autostart, tray,
    minimized, `files[]`, `extra_shortcuts[]`), `.lnk` targets resolve,
@@ -68,7 +72,7 @@ exercise different code paths and different registry roots.
    what will NOT (files outside the install dir, user data elsewhere).
 2. Confirm. Then run the script with `-Uninstall` already done manually,
    or let the script drive it:
-   `... field-verify.ps1 -Program <Program> -Scope user -Uninstall`
+   `... field-verify.ps1 -Program <Program> -Scope user -Installer <Setup-exe> -Uninstall`
    **Expected:** install dir gone, shortcuts gone, Apps & Features entry
    gone, Run value gone. `Uninstall.exe` schedules its own deletion at
    reboot — if it alone remains, reboot and confirm the folder is gone.
@@ -104,7 +108,7 @@ handler first (Settings → Apps → Default apps), if any.
 1. Install the project (either scope).
    **Expected:** View 2 shows a "Will associate: .ext" line before you
    click Install. After install, the script's association checks pass:
-   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope <scope>`
+   `powershell -ExecutionPolicy Bypass -File scripts\field-verify.ps1 -Program <Program> -Scope <scope> -Installer <Setup-exe>`
    — extension key's default value is the project's ProgId,
    `OpenWithProgids` lists the ProgId, the ProgId key carries the
    description, `DefaultIcon`, and a `shell\open\command` pointing at
