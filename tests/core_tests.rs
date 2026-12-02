@@ -111,7 +111,7 @@ fn install_json_records_choices() {
         start_minimized: true,
         ..InstallOptions::default()
     };
-    let j = install_json(&cfg, &opts, Path::new("C:/Prog"));
+    let j = install_json(&cfg, &opts, Path::new("C:/Prog"), &["a.txt".to_string()]);
     assert!(j.contains("\"run_in_tray\": true"));
     assert!(j.contains("\"start_minimized_to_tray\": true"));
     assert!(j.contains("\"scope\": \"user\""));
