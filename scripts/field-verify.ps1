@@ -117,6 +117,20 @@ if ($json -and $json.associations) {
         Check "association ProgId exists: $($a.prog_id)" (Test-Path $pidKey)
         $cmd = Get-ItemProperty "$pidKey\shell\open\command" -ErrorAction SilentlyContinue
         Check "association open command: $($a.prog_id)" ($null -ne $cmd -and $cmd.'(default)' -like "*$InstallDir*") $cmd.'(default)'
+        # Context verbs recorded for this association (v0.5.0).
+        if ($a.verbs) {
+            foreach ($v in $a.verbs) {
+                $verbKey = "$pidKey\shell\$($v.name)"
+                Check "verb exists: $($v.name) ($($a.extension))" (Test-Path $verbKey)
+                $vcmd = Get-ItemProperty "$verbKey\command" -ErrorAction SilentlyContinue
+                Check "verb command: $($v.name)" ($null -ne $vcmd -and $vcmd.'(default)' -like "*$InstallDir*") $vcmd.'(default)'
+                if ($v.was_default) {
+                    $shellItem = Get-Item "$pidKey\shell" -ErrorAction SilentlyContinue
+                    $curShell = if ($shellItem) { $shellItem.GetValue('') } else { $null }
+                    Check "verb is shell default: $($v.name)" ($curShell -eq $v.name) "$curShell"
+                }
+            }
+        }
     }
 }
 
@@ -150,6 +164,23 @@ if ($Uninstall) {
                     Check "association default restored: $($a.extension)" ($cur -eq $a.previous_default) "$cur"
                 } else {
                     Check "association default removed: $($a.extension)" ($cur -ne $a.prog_id) "$cur"
+                }
+                # Verb cleanup only leaves traces when the ProgId
+                # survived (pre-existing); a created ProgId takes its
+                # verbs with it, which the check above already covers.
+                if ($a.verbs -and -not $a.created_progid) {
+                    foreach ($v in $a.verbs) {
+                        Check "verb removed: $($v.name) ($($a.extension))" (-not (Test-Path "$pidKey\shell\$($v.name)"))
+                        if ($v.was_default) {
+                            $shellItem = Get-Item "$pidKey\shell" -ErrorAction SilentlyContinue
+                            $curShell = if ($shellItem) { $shellItem.GetValue('') } else { $null }
+                            if ($a.previous_shell_default) {
+                                Check "shell default restored: $($a.prog_id)" ($curShell -eq $a.previous_shell_default) "$curShell"
+                            } else {
+                                Check "shell default removed: $($a.prog_id)" ($curShell -ne $v.name) "$curShell"
+                            }
+                        }
+                    }
                 }
             }
         }
