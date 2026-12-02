@@ -250,9 +250,9 @@ pack — do not ship it.
   place.
 - Output is **unsigned** (SEAN's standing rule: no signing unless
   required). Windows SmartScreen will warn on first run.
-- The packed exe's Windows GUI/install behaviour is **Unverified**
-  until the packaged project is run on a real Windows PC; pack /
-  inspect / strip themselves are verified on the build host.
+- The packed exe's Windows GUI/install behaviour is field-verified
+  (packed installs were run on a real Windows PC); pack / inspect /
+  strip themselves are verified on the build host.
 
 ## Portable mode: `extract`
 
@@ -358,9 +358,10 @@ Two honest limits:
   (a separate NSIS-based tool); CrimsonInstall does not replace it.
 - **Verification is structural.** `paf-tree` verifies the tree it
   wrote (appinfo.ini read-back, payload file count) on the build host.
-  Whether the result installs cleanly through the PA.c Installer and
-  shows up in the PA.c Platform menu is **Unverified** until run on a
-  real Windows PC with those tools.
+  What it does not do is run the PA.c Installer for you (use
+  `--invoke-installer` for that), so whether the final `.paf.exe`
+  behaves well in the PA.c Platform still depends on the official
+  toolchain on a real Windows PC.
 
 ## Worked example
 
