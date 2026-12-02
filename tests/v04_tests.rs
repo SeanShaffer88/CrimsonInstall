@@ -514,6 +514,9 @@ fn assoc_pack_cli_validates_against_payload_dir() {
             stub_path.to_string_lossy().to_string(),
             "--out".to_string(),
             out.to_string_lossy().to_string(),
+            // The stub here is not a PE and this test's subject is
+            // payload-target validation, not v0.6.0 resource stamping.
+            "--no-stamp".to_string(),
         ]
     };
     // Target missing from the payload folder: pack refuses.

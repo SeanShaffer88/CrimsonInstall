@@ -109,6 +109,9 @@ fn pack_strip_byte_identity_via_cli() {
     let stub = fake_stub();
     std::fs::write(dir.join("stub.exe"), &stub).expect("stub");
     let out = dir.join("Gamma-v3.1-x64-Setup.exe");
+    // --no-stamp: this test's fake stub is not a PE, and its subject is
+    // the pack -> strip byte identity, which since v0.6.0 is the
+    // --no-stamp contract (default pack stamps PE resources first).
     let (code, text) = run_bundle_cli(&[
         "pack".into(),
         "--manifest".into(),
@@ -119,6 +122,7 @@ fn pack_strip_byte_identity_via_cli() {
         dir.join("stub.exe").to_string_lossy().into(),
         "--out".into(),
         out.to_string_lossy().into(),
+        "--no-stamp".into(),
         "--json".into(),
     ]);
     assert_eq!(code, EXIT_OK, "pack output: {text}");
