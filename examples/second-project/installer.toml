@@ -3,6 +3,9 @@
 #   crimsoninstall pack --manifest examples/second-project/installer.toml \
 #     --payload examples/second-project/payload --stub <stub.exe> \
 #     --out SecondApp-v2.5-x64-Setup.exe
+# Or generate its PortableApps.com Format tree with:
+#   crimsoninstall paf-tree --manifest examples/second-project/installer.toml \
+#     --payload examples/second-project/payload --out SecondAppPortable
 program_name = "SecondApp"
 version = "2.5"
 tagline = "A second, different project packaged from the same stub"
@@ -14,3 +17,19 @@ show_autostart = false
 show_tray = true
 show_minimized = true
 compression = "deflate"
+
+# PortableApps.com Format fields, read only by `paf-tree` (see the
+# "PortableApps.com Format: paf-tree" section of docs/AI_PACKAGING.md).
+# Everything not set here falls back to per-project defaults derived
+# from the keys above: Name "SecondApp Portable", AppID
+# "SecondAppPortable", BaseAppName "SecondApp", PackageVersion
+# "2.5.0.0", Start "App\SecondApp\SecondApp.bat".
+[paf]
+category = "Utilities"
+description = "A second, different project packaged from the same stub"
+homepage = "https://github.com/SeanShaffer88/CrimsonInstall"
+# [License] flags — set them honestly; they all default to false.
+shareable = true
+open_source = true
+freeware = true
+commercial_use = true

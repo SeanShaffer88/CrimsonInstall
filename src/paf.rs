@@ -442,6 +442,9 @@ Usage:\n\
     freeware, commercial_use, package_version, start.\n\
     options: --name X --version Y --exe Z --appid A --category C --description D\n\
              --homepage U --language L --package-version X.Y.Z.W\n\
+             --invoke-installer <PortableApps.comInstaller.exe>\n\
+                 run the official installer on the tree right away and\n\
+                 report the .paf.exe it produced\n\
              --force (write into an existing directory) --json\n\
 Exit codes: 0 ok, 2 usage, 3 verification failed, 4 io error\n"
 }
@@ -458,12 +461,52 @@ pub fn run_paf_cli(args: &[String]) -> (u8, String) {
     run_paf_tree(&args[1..])
 }
 
+/// Run the official PortableApps.com Installer on a generated tree.
+/// The installer is invoked with the tree directory as its only
+/// argument and decides its own output filename.
+fn invoke_paf_installer(installer: &Path, out: &Path) -> Result<(), String> {
+    let status = std::process::Command::new(installer)
+        .arg(out)
+        .status()
+        .map_err(|e| format!("cannot run installer {}: {e}", installer.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "installer {} failed: {status}",
+            installer.display()
+        ));
+    }
+    Ok(())
+}
+
+/// `*.paf.exe` files next to the tree (the PA.c Installer writes its
+/// output as a sibling of the app directory). An empty/relative
+/// parent resolves to the current directory.
+fn find_paf_outputs(out: &Path) -> Vec<PathBuf> {
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(&parent) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".paf.exe") {
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    found
+}
+
 fn run_paf_tree(args: &[String]) -> (u8, String) {
     let mut manifest: Option<String> = None;
     let mut payload_dir: Option<String> = None;
     let mut out_dir: Option<String> = None;
     let mut json = false;
     let mut force = false;
+    let mut invoke_installer: Option<String> = None;
     let mut o_name: Option<String> = None;
     let mut o_version: Option<String> = None;
     let mut o_exe: Option<String> = None;
@@ -530,6 +573,10 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
             },
             "--package-version" => match value(&mut i, flag) {
                 Ok(v) => o_package_version = Some(v),
+                Err(e) => return e,
+            },
+            "--invoke-installer" => match value(&mut i, flag) {
+                Ok(v) => invoke_installer = Some(v),
                 Err(e) => return e,
             },
             "--force" => force = true,
@@ -615,11 +662,40 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
         force,
     ) {
         Ok(report) => {
+            // Optional hand-off to the official installer. Only
+            // .paf.exe files NEW since the invocation are reported;
+            // the installer owns its output naming.
+            let mut paf_files: Vec<PathBuf> = Vec::new();
+            if let Some(installer) = &invoke_installer {
+                let existing = find_paf_outputs(&report.out);
+                if let Err(e) = invoke_paf_installer(Path::new(installer), &report.out) {
+                    return (
+                        EXIT_IO,
+                        format!(
+                            "{e}\n(the PAF tree at {} is still valid)",
+                            report.out.display()
+                        ),
+                    );
+                }
+                paf_files = find_paf_outputs(&report.out)
+                    .into_iter()
+                    .filter(|p| !existing.contains(p))
+                    .collect();
+            }
+            let invoked = invoke_installer.is_some();
             if json {
+                let files: Vec<String> = paf_files
+                    .iter()
+                    .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
+                    .collect();
+                let installer_json = invoke_installer
+                    .as_deref()
+                    .map(|s| format!("\"{}\"", json_escape(s)))
+                    .unwrap_or_else(|| "null".to_string());
                 (
                     EXIT_OK,
                     format!(
-                        "{{\"ok\":true,\"out\":\"{}\",\"appid\":\"{}\",\"name\":\"{}\",\"package_version\":\"{}\",\"payload_files\":{},\"appinfo\":\"{}\",\"start\":\"{}\"}}",
+                        "{{\"ok\":true,\"out\":\"{}\",\"appid\":\"{}\",\"name\":\"{}\",\"package_version\":\"{}\",\"payload_files\":{},\"appinfo\":\"{}\",\"start\":\"{}\",\"invoked\":{},\"installer\":{},\"paf_files\":[{}]}}",
                         json_escape(&report.out.to_string_lossy()),
                         json_escape(&report.appid),
                         json_escape(&report.name),
@@ -627,20 +703,35 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                         report.payload_files,
                         json_escape(&report.appinfo.to_string_lossy()),
                         json_escape(&paf.start),
+                        invoked,
+                        installer_json,
+                        files.join(","),
                     ),
                 )
             } else {
-                (
-                    EXIT_OK,
-                    format!(
-                        "PAF tree: {} {} -> {} ({} payload files)\nNext: PortableApps.comInstaller.exe {}",
-                        report.name,
-                        report.package_version,
-                        report.out.display(),
-                        report.payload_files,
-                        report.out.display(),
-                    ),
-                )
+                let mut s = format!(
+                    "PAF tree: {} {} -> {} ({} payload files)",
+                    report.name,
+                    report.package_version,
+                    report.out.display(),
+                    report.payload_files,
+                );
+                if invoked {
+                    if paf_files.is_empty() {
+                        s.push_str("\nInstaller ran; no new .paf.exe found next to the tree");
+                    } else {
+                        s.push_str("\nPAF packages:");
+                        for p in &paf_files {
+                            s.push_str(&format!("\n  {}", p.display()));
+                        }
+                    }
+                } else {
+                    s.push_str(&format!(
+                        "\nNext: PortableApps.comInstaller.exe {}",
+                        report.out.display()
+                    ));
+                }
+                (EXIT_OK, s)
             }
         }
         Err(e) => (EXIT_VERIFY, e),

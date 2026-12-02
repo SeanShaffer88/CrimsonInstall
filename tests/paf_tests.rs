@@ -257,6 +257,138 @@ fn paf_tree_usage_and_icon_errors() {
     let _ = std::fs::remove_dir_all(&payload);
 }
 
+/// A stand-in for the official PortableApps.com Installer: on success
+/// it drops a `*.paf.exe` next to the tree (as the real one does),
+/// honouring the directory argument it is passed.
+fn write_fake_installer(dir: &Path, name: &str, succeed: bool) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let p = dir.join(name);
+        let body = if succeed {
+            "#!/bin/sh\ntouch \"$1_1.0.0.0.paf.exe\"\n".to_string()
+        } else {
+            "#!/bin/sh\nexit 3\n".to_string()
+        };
+        std::fs::write(&p, body).expect("installer");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        p
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join(format!("{name}.cmd"));
+        let body = if succeed {
+            "@echo off\r\ntype NUL > \"%~1_1.0.0.0.paf.exe\"\r\nexit /b 0\r\n".to_string()
+        } else {
+            "@echo off\r\nexit /b 3\r\n".to_string()
+        };
+        std::fs::write(&p, body).expect("installer");
+        p
+    }
+}
+
+fn paf_tree_cmd(dir: &Path, out: &Path, payload: &Path) -> Vec<String> {
+    vec![
+        "paf-tree".into(),
+        "--manifest".into(),
+        dir.join("installer.toml").to_string_lossy().into(),
+        "--payload".into(),
+        payload.to_string_lossy().into(),
+        "--out".into(),
+        out.to_string_lossy().into(),
+    ]
+}
+
+#[test]
+fn paf_tree_invoke_installer_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("ci-paf-invoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let payload = payload_dir("invoke");
+    std::fs::write(
+        dir.join("installer.toml"),
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\n",
+    )
+    .expect("manifest");
+    let out = dir.join("GammaPortable");
+    let installer = write_fake_installer(&dir, "fake-installer", true);
+
+    // A .paf.exe that predates the invocation must not be reported.
+    std::fs::write(dir.join("OldPortable_0.1.0.0.paf.exe"), b"old").expect("old paf");
+
+    let mut args = paf_tree_cmd(&dir, &out, &payload);
+    args.push("--invoke-installer".into());
+    args.push(installer.to_string_lossy().into());
+    args.push("--json".into());
+    let (code, text) = run_paf_cli(&args);
+    assert_eq!(code, crimsoninstall::bundle::EXIT_OK, "output: {text}");
+    assert!(text.contains("\"invoked\":true"), "json: {text}");
+    assert!(
+        text.contains("GammaPortable_1.0.0.0.paf.exe"),
+        "json: {text}"
+    );
+    assert!(
+        !text.contains("OldPortable_0.1.0.0.paf.exe"),
+        "json: {text}"
+    );
+    assert!(out.join("App/AppInfo/appinfo.ini").is_file());
+
+    // Text mode reports the package and drops the "Next:" line.
+    let out2 = dir.join("GammaPortable2");
+    let mut args = paf_tree_cmd(&dir, &out2, &payload);
+    args.push("--invoke-installer".into());
+    args.push(installer.to_string_lossy().into());
+    let (code, text) = run_paf_cli(&args);
+    assert_eq!(code, crimsoninstall::bundle::EXIT_OK, "output: {text}");
+    assert!(text.contains("PAF packages:"), "text: {text}");
+    assert!(
+        text.contains("GammaPortable2_1.0.0.0.paf.exe"),
+        "text: {text}"
+    );
+    assert!(!text.contains("Next:"), "text: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&payload);
+}
+
+#[test]
+fn paf_tree_invoke_installer_failures() {
+    let dir = std::env::temp_dir().join(format!("ci-paf-invoke-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let payload = payload_dir("invokeerr");
+    std::fs::write(
+        dir.join("installer.toml"),
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\n",
+    )
+    .expect("manifest");
+    let out = dir.join("GammaPortable");
+
+    // Installer exits non-zero: io error, but the tree stays valid.
+    let failing = write_fake_installer(&dir, "failing-installer", false);
+    let mut args = paf_tree_cmd(&dir, &out, &payload);
+    args.push("--invoke-installer".into());
+    args.push(failing.to_string_lossy().into());
+    let (code, text) = run_paf_cli(&args);
+    assert_eq!(code, crimsoninstall::bundle::EXIT_IO, "output: {text}");
+    assert!(text.contains("still valid"), "text: {text}");
+    assert!(out.join("App/AppInfo/appinfo.ini").is_file());
+
+    // Installer path does not exist: io error, same tree guarantee.
+    let out2 = dir.join("GammaPortable2");
+    let missing = dir.join("no-such-installer");
+    let mut args = paf_tree_cmd(&dir, &out2, &payload);
+    args.push("--invoke-installer".into());
+    args.push(missing.to_string_lossy().into());
+    let (code, text) = run_paf_cli(&args);
+    assert_eq!(code, crimsoninstall::bundle::EXIT_IO, "output: {text}");
+    assert!(text.contains("cannot run installer"), "text: {text}");
+    assert!(out2.join("App/AppInfo/appinfo.ini").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&payload);
+}
+
 /// write_paf_tree's force path must leave foreign files alone.
 #[test]
 fn paf_tree_force_preserves_foreign_files() {

@@ -272,7 +272,15 @@ crimsoninstall paf-tree --manifest <project>/installer.toml \
   --payload <project>/payload --out <AppNamePortable> \
   [--name X --version Y --exe Z --appid A --category C --description D
    --homepage U --language L --package-version X.Y.Z.W] [--force] [--json]
+crimsoninstall paf-tree … --invoke-installer <PortableApps.comInstaller.exe>
 ```
+
+With `--invoke-installer`, the official installer is run on the tree
+right away (it receives the tree directory as its only argument) and
+the command reports the `*.paf.exe` files it produced next to the tree
+— only ones new since the invocation; the installer owns its output
+naming. If the installer fails, that is an io error (exit 4) and the
+generated tree stays valid on disk.
 
 Generates a **PortableApps.com Format directory tree**, not a `.paf.exe`:
 
@@ -359,3 +367,18 @@ Expected inspect result: `bundle: true`, program `SecondApp`, version
 `data/note.txt`, `crc_ok: true`, and `version_info` showing
 ProductName `SecondApp`, FileVersion `2.5` (the example sets no
 `icon_file`, so the icon stays the stub's).
+
+The same example carries a `[paf]` section, so it also demonstrates
+PAF tree mode:
+
+```sh
+crimsoninstall paf-tree \
+  --manifest examples/second-project/installer.toml \
+  --payload  examples/second-project/payload \
+  --out      SecondAppPortable --json
+```
+
+Expected `appinfo.ini`: AppID `SecondAppPortable`, Category
+`Utilities`, `Shareable=true` / `OpenSource=true` / `Freeware=true` /
+`CommercialUse=true` (all set in the example's `[paf]` section),
+`PackageVersion=2.5.0.0`, `Start=App\SecondApp\SecondApp.bat`.
