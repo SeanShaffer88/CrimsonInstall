@@ -221,9 +221,9 @@ mod gui {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetStockObject,
-        SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_GUI_FONT, DT_CENTER,
-        DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, TRANSPARENT,
+        CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
+        FrameRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
+        DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
@@ -231,7 +231,7 @@ mod gui {
         INITCOMMONCONTROLSEX, PBM_SETPOS, PROGRESS_CLASSW,
     };
     use windows_sys::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -240,6 +240,8 @@ mod gui {
     const CRIMSON: u32 = 0x004526DC; // #DC2645
     const WHITE: u32 = 0x00FFFFFF;
     const GRAY: u32 = 0x00B8B3AD;
+    const SURFACE: u32 = 0x002E2A2A; // #2A2A2E, plain-button fill
+    const LINK: u32 = 0x00937AFF; // #FF7A93 light crimson-pink, readable on charcoal
     const WM_APP_PROGRESS: u32 = WM_APP + 10;
     const WM_APP_DONE: u32 = WM_APP + 11;
 
@@ -273,7 +275,9 @@ mod gui {
         view3: Vec<HWND>,
         bg_brush: HBRUSH,
         crimson_brush: HBRUSH,
-        big_font: HFONT,
+        surface_brush: HBRUSH,
+        border_brush: HBRUSH,
+        fonts: Vec<HFONT>,
         install_dir: PathBuf,
     }
 
@@ -439,18 +443,18 @@ mod gui {
         }
     }
 
-    unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) -> Box<State> {
-        let cfg = config::installer_config();
-        let bg_brush = CreateSolidBrush(BG);
-        let crimson_brush = CreateSolidBrush(CRIMSON);
-        let big_font = CreateFontW(
-            30,
+    /// Segoe UI at `pt` points for the window's DPI (negative height = the
+    /// character height, so sizes are true point sizes at any scaling).
+    unsafe fn make_font(dpi: u32, pt: i32, weight: i32, underline: bool) -> HFONT {
+        CreateFontW(
+            // -(pt * dpi / 72): MulDiv without the extra windows-sys feature.
+            -((pt * dpi as i32) / 72),
             0,
             0,
             0,
-            600,
+            weight,
             0,
-            0,
+            if underline { 1 } else { 0 },
             0,
             0,
             0,
@@ -458,15 +462,47 @@ mod gui {
             0,
             0,
             w("Segoe UI").as_ptr(),
-        );
-        let gui_font = GetStockObject(DEFAULT_GUI_FONT) as HFONT;
+        )
+    }
+
+    unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) -> Box<State> {
+        let cfg = config::installer_config();
+        let bg_brush = CreateSolidBrush(BG);
+        let crimson_brush = CreateSolidBrush(CRIMSON);
+        let surface_brush = CreateSolidBrush(SURFACE);
+        let border_brush = CreateSolidBrush(GRAY);
+        // v0.1.1: all text ~+35% over v0.1.0 (title was ~22pt effective,
+        // everything else the ~9pt DEFAULT_GUI_FONT).
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 {
+                96
+            } else {
+                d
+            }
+        };
+        let header_font = make_font(dpi, 14, 600, false);
+        let title_font = make_font(dpi, 32, 700, false);
+        let subtitle_font = make_font(dpi, 14, 400, false);
+        let link_font = make_font(dpi, 13, 400, true);
+        let body_font = make_font(dpi, 12, 400, false);
+        let button_font = make_font(dpi, 15, 700, false);
         let mut st = Box::new(State {
             view1: Vec::new(),
             view2: Vec::new(),
             view3: Vec::new(),
             bg_brush,
             crimson_brush,
-            big_font,
+            surface_brush,
+            border_brush,
+            fonts: vec![
+                header_font,
+                title_font,
+                subtitle_font,
+                link_font,
+                body_font,
+                button_font,
+            ],
             install_dir: PathBuf::new(),
         });
 
@@ -477,9 +513,9 @@ mod gui {
             "Built by Sean Shaffer",
             SS_CENTER,
             0,
-            22,
+            18,
             540,
-            22,
+            28,
             ID_HEADER,
             hinst,
         );
@@ -489,13 +525,13 @@ mod gui {
             &cfg.program_name,
             SS_CENTER,
             0,
-            92,
+            72,
             540,
-            44,
+            58,
             ID_TITLE,
             hinst,
         );
-        set_font(title, big_font);
+        set_font(title, title_font);
         let sub_text = if cfg.tagline.is_empty() {
             format!("Version {}", cfg.version)
         } else {
@@ -506,10 +542,10 @@ mod gui {
             "STATIC",
             &sub_text,
             SS_CENTER,
-            20,
-            142,
-            500,
-            22,
+            10,
+            138,
+            520,
+            28,
             ID_SUBTITLE,
             hinst,
         );
@@ -519,9 +555,9 @@ mod gui {
             "View License Agreement",
             SS_CENTER | SS_NOTIFY,
             0,
-            196,
+            182,
             540,
-            22,
+            28,
             ID_LICENSE,
             hinst,
         );
@@ -530,17 +566,18 @@ mod gui {
             "BUTTON",
             "Continue",
             (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
-            170,
-            268,
-            200,
-            44,
+            160,
+            258,
+            220,
+            52,
             ID_CONTINUE,
             hinst,
         );
+        set_font(header, header_font);
+        set_font(subtitle, subtitle_font);
+        set_font(license, link_font);
+        set_font(cont, button_font);
         for h in [header, title, subtitle, license, cont] {
-            if h != title && h != cont {
-                set_font(h, gui_font);
-            }
             st.view1.push(h);
         }
 
@@ -551,22 +588,22 @@ mod gui {
             "Installation Options",
             0,
             30,
-            22,
+            20,
             300,
-            24,
+            30,
             ID_HEADING2,
             hinst,
         );
-        set_font(heading, gui_font);
+        set_font(heading, header_font);
         let radio_user = make_control(
             hwnd,
             "BUTTON",
             "Install for me only  (%LocalAppData%)",
-            BS_AUTORADIOBUTTON as u32 | WS_GROUP,
+            (BS_OWNERDRAW | BS_AUTORADIOBUTTON) as u32 | WS_GROUP,
             40,
-            66,
+            58,
             460,
-            22,
+            28,
             ID_RADIO_USER,
             hinst,
         );
@@ -574,11 +611,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install for all users  (Program Files, needs admin)",
-            BS_AUTORADIOBUTTON as u32,
+            (BS_OWNERDRAW | BS_AUTORADIOBUTTON) as u32,
             40,
-            92,
+            88,
             460,
-            22,
+            28,
             ID_RADIO_SYSTEM,
             hinst,
         );
@@ -588,9 +625,9 @@ mod gui {
             "",
             WS_BORDER | ES_AUTOHSCROLL as u32,
             40,
-            126,
+            124,
             360,
-            24,
+            30,
             ID_EDIT_PATH,
             hinst,
         );
@@ -598,25 +635,25 @@ mod gui {
             hwnd,
             "BUTTON",
             "Browse...",
-            0,
+            BS_OWNERDRAW as u32,
             408,
-            124,
+            122,
             92,
-            26,
+            32,
             ID_BROWSE,
             hinst,
         );
-        set_font(browse, gui_font);
+        set_font(browse, body_font);
         // Tooltips (scoped rule: non-standard / icon-only controls).
         let chk_desktop = make_control(
             hwnd,
             "BUTTON",
             "Create Desktop shortcut",
-            BS_AUTOCHECKBOX as u32,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
-            168,
-            300,
-            22,
+            166,
+            440,
+            28,
             ID_CHK_DESKTOP,
             hinst,
         );
@@ -624,11 +661,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Create Start Menu shortcut",
-            BS_AUTOCHECKBOX as u32,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
-            194,
-            300,
-            22,
+            196,
+            440,
+            28,
             ID_CHK_STARTMENU,
             hinst,
         );
@@ -636,11 +673,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Auto-start at Windows login",
-            BS_AUTOCHECKBOX as u32,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
-            220,
-            300,
-            22,
+            226,
+            440,
+            28,
             ID_CHK_AUTOSTART,
             hinst,
         );
@@ -648,11 +685,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Run in system tray",
-            BS_AUTOCHECKBOX as u32,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
-            246,
-            300,
-            22,
+            256,
+            440,
+            28,
             ID_CHK_TRAY,
             hinst,
         );
@@ -660,24 +697,35 @@ mod gui {
             hwnd,
             "BUTTON",
             "Start minimized to system tray",
-            BS_AUTOCHECKBOX as u32,
+            (BS_OWNERDRAW | BS_AUTOCHECKBOX) as u32,
             40,
-            272,
-            320,
-            22,
+            286,
+            440,
+            28,
             ID_CHK_MINIMIZED,
             hinst,
         );
-        let back = make_control(hwnd, "BUTTON", "Back", 0, 40, 330, 110, 38, ID_BACK, hinst);
+        let back = make_control(
+            hwnd,
+            "BUTTON",
+            "Back",
+            BS_OWNERDRAW as u32,
+            40,
+            338,
+            120,
+            44,
+            ID_BACK,
+            hinst,
+        );
         let install = make_control(
             hwnd,
             "BUTTON",
             "Install",
             (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
-            330,
-            330,
-            170,
-            38,
+            320,
+            338,
+            180,
+            44,
             ID_INSTALL,
             hinst,
         );
@@ -694,9 +742,10 @@ mod gui {
             back,
             install,
         ] {
-            set_font(h, gui_font);
+            set_font(h, body_font);
             st.view2.push(h);
         }
+        set_font(install, button_font);
         st.view2.push(heading);
         set_checked(radio_user, cfg.default_scope == Scope::User);
         set_checked(radio_sys, cfg.default_scope == Scope::System);
@@ -720,22 +769,22 @@ mod gui {
             "Installing...",
             SS_CENTER,
             20,
-            130,
+            118,
             500,
-            24,
+            30,
             ID_STATUS,
             hinst,
         );
-        set_font(status, gui_font);
+        set_font(status, subtitle_font);
         let progress = CreateWindowExW(
             0,
             PROGRESS_CLASSW,
             std::ptr::null(),
             WS_CHILD | WS_VISIBLE,
             70,
-            170,
+            162,
             400,
-            22,
+            24,
             hwnd,
             ID_PROGRESS as isize as *mut c_void as HWND,
             hinst,
@@ -746,17 +795,27 @@ mod gui {
             "BUTTON",
             "Close",
             BS_OWNERDRAW as u32,
-            170,
-            250,
-            200,
-            42,
+            160,
+            242,
+            220,
+            50,
             ID_DONE,
             hinst,
         );
+        set_font(done, button_font);
         let launch = make_control(
-            hwnd, "BUTTON", "Launch", 0, 385, 248, 110, 40, ID_LAUNCH, hinst,
+            hwnd,
+            "BUTTON",
+            "Launch",
+            BS_OWNERDRAW as u32,
+            390,
+            244,
+            110,
+            46,
+            ID_LAUNCH,
+            hinst,
         );
-        set_font(launch, gui_font);
+        set_font(launch, body_font);
         st.view3.push(status);
         st.view3.push(progress);
         st.view3.push(done);
@@ -826,47 +885,149 @@ mod gui {
                 0
             }
             WM_CTLCOLORSTATIC => {
-                let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
-                let id = GetDlgCtrlID(lparam as HWND);
-                SetBkMode(lparam as *mut c_void as *mut _, TRANSPARENT as i32);
-                if id == ID_LICENSE {
-                    SetTextColor(lparam as *mut c_void as *mut _, 0x00FF9D5C); // light blue-ish link (COLORREF BGR)
-                } else if id == ID_HEADER {
-                    SetTextColor(lparam as *mut c_void as *mut _, CRIMSON);
-                } else if id == ID_SUBTITLE || id == ID_STATUS {
-                    SetTextColor(lparam as *mut c_void as *mut _, GRAY);
-                } else {
-                    SetTextColor(lparam as *mut c_void as *mut _, WHITE);
+                // The HDC is wparam; lparam is the control HWND. v0.1.0
+                // passed lparam to SetBkMode/SetTextColor, so those calls
+                // silently failed on an invalid DC and every label painted
+                // its text over the default opaque white background.
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if ptr.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
-                SetBkColor(lparam as *mut c_void as *mut _, BG);
+                let st = &*ptr;
+                let hdc = wparam as *mut c_void as *mut _;
+                let id = GetDlgCtrlID(lparam as HWND);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                if id == ID_LICENSE {
+                    SetTextColor(hdc, LINK);
+                } else {
+                    SetTextColor(hdc, WHITE);
+                }
                 st.bg_brush as LRESULT
             }
             WM_CTLCOLORBTN => {
-                let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
-                SetBkMode(lparam as *mut c_void as *mut _, TRANSPARENT as i32);
-                SetTextColor(lparam as *mut c_void as *mut _, WHITE);
-                SetBkColor(lparam as *mut c_void as *mut _, BG);
+                // Kept correct for any non-owner-draw button; the check /
+                // radio / push buttons are owner-drawn (see WM_DRAWITEM)
+                // because themed comctl32 v6 button-family controls paint
+                // their captions with system colours and ignore this.
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if ptr.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let st = &*ptr;
+                let hdc = wparam as *mut c_void as *mut _;
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, WHITE);
+                st.bg_brush as LRESULT
+            }
+            WM_CTLCOLOREDIT => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if ptr.is_null() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let st = &*ptr;
+                let hdc = wparam as *mut c_void as *mut _;
+                SetBkMode(hdc, 2); // OPAQUE, with the charcoal colour below
+                SetBkColor(hdc, BG);
+                SetTextColor(hdc, WHITE);
                 st.bg_brush as LRESULT
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
-                let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
-                FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
-                SetBkMode(dis.hDC, TRANSPARENT as i32);
-                SetTextColor(dis.hDC, WHITE);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if ptr.is_null() {
+                    return 0;
+                }
+                let st = &*ptr;
+                let id = dis.CtlID as i32;
                 let len = GetWindowTextLengthW(dis.hwndItem);
                 let mut buf = vec![0u16; (len + 1) as usize];
                 if len > 0 {
                     GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), len + 1);
                 }
+                SetBkMode(dis.hDC, TRANSPARENT as i32);
+                SetTextColor(dis.hDC, WHITE);
                 let mut rc = dis.rcItem;
-                DrawTextW(
-                    dis.hDC,
-                    buf.as_ptr(),
-                    len,
-                    &mut rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+                match id {
+                    ID_CONTINUE | ID_INSTALL | ID_DONE => {
+                        FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
+                        DrawTextW(
+                            dis.hDC,
+                            buf.as_ptr(),
+                            len,
+                            &mut rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                    ID_CHK_DESKTOP | ID_CHK_STARTMENU | ID_CHK_AUTOSTART | ID_CHK_TRAY
+                    | ID_CHK_MINIMIZED | ID_RADIO_USER | ID_RADIO_SYSTEM => {
+                        // Owner-drawn check/radio: themed controls would
+                        // paint the caption in system colours on a light
+                        // box; here the caption is white on charcoal and
+                        // the glyph is a charcoal box/circle with a
+                        // crimson mark when checked.
+                        FillRect(dis.hDC, &dis.rcItem, st.bg_brush);
+                        let checked =
+                            SendMessageW(dis.hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
+                        let glyph = 18;
+                        let top = dis.rcItem.top + (dis.rcItem.bottom - dis.rcItem.top - glyph) / 2;
+                        let g = RECT {
+                            left: dis.rcItem.left,
+                            top,
+                            right: dis.rcItem.left + glyph,
+                            bottom: top + glyph,
+                        };
+                        if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
+                            let pen = CreatePen(PS_SOLID, 1, GRAY);
+                            let old_pen = SelectObject(dis.hDC, pen);
+                            let old_brush = SelectObject(dis.hDC, st.bg_brush);
+                            Ellipse(dis.hDC, g.left, g.top, g.right, g.bottom);
+                            SelectObject(dis.hDC, old_brush);
+                            SelectObject(dis.hDC, old_pen);
+                            DeleteObject(pen);
+                            if checked {
+                                let pen2 = CreatePen(PS_SOLID, 1, CRIMSON);
+                                let old_pen2 = SelectObject(dis.hDC, pen2);
+                                let old_brush2 = SelectObject(dis.hDC, st.crimson_brush);
+                                Ellipse(dis.hDC, g.left + 5, g.top + 5, g.right - 5, g.bottom - 5);
+                                SelectObject(dis.hDC, old_brush2);
+                                SelectObject(dis.hDC, old_pen2);
+                                DeleteObject(pen2);
+                            }
+                        } else {
+                            FrameRect(dis.hDC, &g, st.border_brush);
+                            if checked {
+                                let inner = RECT {
+                                    left: g.left + 4,
+                                    top: g.top + 4,
+                                    right: g.right - 4,
+                                    bottom: g.bottom - 4,
+                                };
+                                FillRect(dis.hDC, &inner, st.crimson_brush);
+                            }
+                        }
+                        rc.left += glyph + 10;
+                        DrawTextW(
+                            dis.hDC,
+                            buf.as_ptr(),
+                            len,
+                            &mut rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                    _ => {
+                        // Plain push buttons (Back / Browse / Launch):
+                        // charcoal surface, light border, white caption.
+                        FillRect(dis.hDC, &dis.rcItem, st.surface_brush);
+                        FrameRect(dis.hDC, &dis.rcItem, st.border_brush);
+                        DrawTextW(
+                            dis.hDC,
+                            buf.as_ptr(),
+                            len,
+                            &mut rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                }
                 1
             }
             WM_COMMAND => {
@@ -1018,7 +1179,11 @@ mod gui {
                     let st = Box::from_raw(ptr);
                     DeleteObject(st.bg_brush);
                     DeleteObject(st.crimson_brush);
-                    DeleteObject(st.big_font);
+                    DeleteObject(st.surface_brush);
+                    DeleteObject(st.border_brush);
+                    for f in &st.fonts {
+                        DeleteObject(*f);
+                    }
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
                 PostQuitMessage(0);
