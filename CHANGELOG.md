@@ -1,5 +1,41 @@
 # Changelog
 
+## [Unreleased]
+
+- **`paf-tree` trees are now installer-complete, and `--invoke-installer`
+  can no longer hang forever.** Analysis of the official PortableApps.com
+  Installer 3.9.22 (its builder source ships inside its own package)
+  showed why a `paf-tree` tree could stall a CI packaging step for ~30
+  minutes: run from the command line the installer builds unattended
+  only when the tree is complete — every missing piece is an interactive
+  prompt or a logged error, and a logged error parks the wizard on its
+  finish page instead of exiting. The old tree missed up to three of
+  its checks. Fixes:
+  - The root launcher slot is filled: `<AppID>.exe` at the tree root is
+    a copy of the `[Control] Start` executable (the installer requires
+    an `.exe` there). A differing file already in that slot (a real
+    launcher) is left alone on `--force` re-runs.
+  - `appicon_16.png` and `appicon_32.png` are always emitted: PNG
+    frames pass through as before, and the required sizes are derived
+    from the best available frame (PNG or BMP/DIB at 8/24/32bpp,
+    decoded and scaled with the crate's own PNG codec) when the icon
+    has no PNG frame at that size. An icon whose frames cannot supply
+    them fails with the reason instead of emitting a rejected tree.
+  - `icon_file` is now required for `paf-tree` (the installer will not
+    build without `appicon.ico`).
+  - The license text is written to `App/AppInfo/EULA.txt` — the slot
+    the installer actually reads — instead of the inert `License.txt`.
+    A manifest that explicitly names an unreadable `license_file` is
+    now a hard error rather than a silent skip.
+  - `[paf] start` must point into the payload (`App\<BaseAppName>\...`)
+    at a file the payload actually contains; anything else fails fast
+    with the reason.
+  - `--invoke-installer` runs under `--installer-timeout-secs`
+    (default 600; 0 = wait forever): on timeout the installer is
+    killed and the error names the installer's checklist. An installer
+    that exits successfully but produces no new `.paf.exe` is now an
+    io error too, not a quiet success.
+
 ## [0.8.0] - 2026-12-02
 
 - **Repair mode (`--repair`):** re-extracts the payload over an

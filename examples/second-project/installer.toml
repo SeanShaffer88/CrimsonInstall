@@ -12,6 +12,7 @@ tagline = "A second, different project packaged from the same stub"
 exe_name = "SecondApp.bat"
 publisher = "Sean Shaffer"
 license_file = "license.txt"
+icon_file = "../../assets/icon.ico"
 default_scope = "user"
 show_autostart = false
 show_tray = true
