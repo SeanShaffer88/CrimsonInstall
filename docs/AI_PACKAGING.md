@@ -278,7 +278,8 @@ crimsoninstall paf-tree --manifest <project>/installer.toml \
   --payload <project>/payload --out <AppNamePortable> \
   [--name X --version Y --exe Z --appid A --category C --description D
    --homepage U --language L --package-version X.Y.Z.W] [--force] [--json]
-crimsoninstall paf-tree … --invoke-installer <PortableApps.comInstaller.exe>
+crimsoninstall paf-tree … --invoke-installer <PortableApps.comInstaller.exe> \
+  [--installer-timeout-secs 600]
 ```
 
 With `--invoke-installer`, the official installer is run on the tree
@@ -286,17 +287,48 @@ right away (it receives the tree directory as its only argument) and
 the command reports the `*.paf.exe` files it produced next to the tree
 — only ones new since the invocation; the installer owns its output
 naming. If the installer fails, that is an io error (exit 4) and the
-generated tree stays valid on disk.
+generated tree stays valid on disk. An installer that exits
+successfully but produces no new `.paf.exe` is likewise an io error.
+
+**The unattended contract.** Run from the command line, the official
+installer (PortableApps.com Installer **3.9.22** is the tested
+version) builds without a GUI and exits on success — but only when
+the tree is complete. Its builder source shows every missing piece
+becomes either an interactive prompt or a logged error, and a logged
+error parks the wizard on its finish page instead of exiting; on a
+headless CI runner the process then waits forever. The tree must
+therefore contain, and `paf-tree` guarantees or refuses to build:
+
+- an `.exe` at the tree root (the launcher slot — filled with a copy
+  of the `Start` executable named `<AppID>.exe`)
+- `help.html` at the tree root
+- `App/AppInfo/appicon.ico`, `appicon_16.png` and `appicon_32.png`
+- `appinfo.ini` with `[Details] Name` / `AppID` and `[Version]
+  DisplayVersion` / `PackageVersion`
+- a `[Control] Start` whose target file exists in the tree (it must
+  point into the payload area, `App\<BaseAppName>\...`)
+
+Because a blocked installer hangs silently, `--invoke-installer`
+runs it under a timeout: `--installer-timeout-secs N`, default **600**
+(0 = wait forever). On timeout the installer is killed and the error
+names the checklist above. Keep the timeout bounded in CI — an
+incomplete tree otherwise surfaces only when the CI job itself is
+killed hours later (this exact hang cost a release run ~30 minutes
+before it was caught by hand).
 
 Generates a **PortableApps.com Format directory tree**, not a `.paf.exe`:
 
 ```text
 <AppNamePortable>/
+  <AppID>.exe                   copy of the Start executable (root
+                                launcher slot the installer requires)
   App/AppInfo/appinfo.ini       generated from installer.toml + [paf]
-  App/AppInfo/appicon.ico       copied from icon_file, when set (validated)
-  App/AppInfo/appicon_<N>.png   PNG frames of that icon, when set
+  App/AppInfo/appicon.ico       copied from icon_file (validated)
+  App/AppInfo/appicon_<N>.png   PNG frames of that icon; the required
+                                16/32 sizes are derived when absent
   App/AppInfo/installer.ini     generated when [paf] close_exe is set
-  App/AppInfo/License.txt       copied from license_file, when it exists
+  App/AppInfo/EULA.txt          copied from license_file, when the
+                                manifest names one and it exists
   App/<BaseAppName>/...         the payload, unmodified
   Data/                         empty; where the app should write settings
   help.html                     minimal, generated
@@ -346,14 +378,29 @@ overwriting CrimsonInstall's own files and leaving anything else there
 alone; without it, an existing output directory is a verification
 failure (exit 3).
 
-Icon handling: when `icon_file` is set, the validated `.ico` is copied
-as `appicon.ico`, and every PNG frame inside it is also written as
-`appicon_<width>.png` (width 0 in the ICO directory = 256; BMP/DIB
-frames stay in the .ico — the PA.c Platform renders PNG frames
-directly). `installer.ini` is written only when `close_exe` is set
+Icon handling: `icon_file` is **required** for `paf-tree` — without
+it there is no `appicon.ico`, and the installer will not build. The
+validated `.ico` is copied as `appicon.ico`, and every PNG frame
+inside it is also written as `appicon_<width>.png` (width 0 in the
+ICO directory = 256). The two sizes the installer checks for,
+`appicon_16.png` and `appicon_32.png`, are **derived** when the icon
+has no PNG frame at that size: the best frame (exact size first,
+then smallest larger, then largest smaller; PNG or BMP/DIB) is
+decoded and scaled with the crate's own PNG codec. DIB frames at 8,
+24 and 32bpp convert; a frame in any other depth, or an icon with no
+usable frame at all, is a verification failure (exit 3) naming the
+gap — `paf-tree` never emits a tree the installer would reject or
+prompt on. `installer.ini` is written only when `close_exe` is set
 and does not name the same executable as `Start` (the official
 installer already checks that one); it carries a `[CheckRunning]`
 section with `CloseEXE=` and, when set, `CloseName=`.
+
+License handling: the manifest's license text lands in
+`App/AppInfo/EULA.txt`, the slot the official installer reads the
+license agreement from. A manifest that explicitly sets
+`license_file` to a file that cannot be read is a verification
+failure; a project that never ships the default `license.txt` simply
+gets no `EULA.txt` (the installer does not require one).
 
 Two honest limits:
 
@@ -363,11 +410,19 @@ Two honest limits:
   write into `%APPDATA%` need the official PortableApps.com Launcher
   (a separate NSIS-based tool); CrimsonInstall does not replace it.
 - **Verification is structural.** `paf-tree` verifies the tree it
-  wrote (appinfo.ini read-back, payload file count) on the build host.
-  What it does not do is run the PA.c Installer for you (use
-  `--invoke-installer` for that), so whether the final `.paf.exe`
-  behaves well in the PA.c Platform still depends on the official
-  toolchain on a real Windows PC.
+  wrote (appinfo.ini read-back, payload file count, and the files
+  the installer checks for: root `.exe`, icon set, `Start` target)
+  on the build host. What it does not do is run the PA.c Installer
+  for you (use `--invoke-installer` for that), so whether the final
+  `.paf.exe` behaves well in the PA.c Platform still depends on the
+  official toolchain on a real Windows PC.
+- **The root `<AppID>.exe` is a copy, not a launcher.** It fills the
+  launcher slot with the app itself, which is right for apps that
+  are portable by design. An app that needs the real PortableApps.com
+  Launcher (settings redirection) can replace that file with a
+  generated launcher afterwards; `paf-tree --force` leaves a root
+  `<AppID>.exe` whose bytes differ from the `Start` executable
+  untouched.
 
 ## Worked example
 
@@ -387,8 +442,8 @@ crimsoninstall inspect SecondApp-v2.5-x64-Setup.exe --json
 Expected inspect result: `bundle: true`, program `SecondApp`, version
 `2.5`, exe `SecondApp.bat`, payload listing `SecondApp.bat` and
 `data/note.txt`, `crc_ok: true`, and `version_info` showing
-ProductName `SecondApp`, FileVersion `2.5` (the example sets no
-`icon_file`, so the icon stays the stub's).
+ProductName `SecondApp`, FileVersion `2.5` (the example sets
+`icon_file`, so the packed exe is stamped with its icon).
 
 The same example carries a `[paf]` section, so it also demonstrates
 PAF tree mode:

@@ -2,8 +2,9 @@
 //! generation, the on-disk tree, and the `paf-tree` CLI end-to-end.
 
 use crimsoninstall::paf::{
-    appinfo_ini, help_html, installer_ini, package_version_from, parse_paf_section,
-    png_frames_from_ico, run_paf_cli, write_paf_tree, PafOptions,
+    appicon_png_set, appinfo_ini, dib_to_rgba, help_html, installer_ini, package_version_from,
+    parse_paf_section, png_decode, png_encode, png_frames_from_ico, run_paf_cli, write_paf_tree,
+    PafOptions,
 };
 use crimsoninstall::parse_config;
 use std::path::Path;
@@ -113,10 +114,16 @@ fn paf_tree_end_to_end_via_cli() {
     let payload = payload_dir("treepayload");
     std::fs::write(
         dir.join("installer.toml"),
-        "program_name = \"Gamma\"\nversion = \"3.1\"\ntagline = \"G app\"\nexe_name = \"Gamma.exe\"\nlicense_file = \"license.txt\"\n[paf]\ncategory = \"Utilities\"\nshareable = true\n",
+        "program_name = \"Gamma\"\nversion = \"3.1\"\ntagline = \"G app\"\nexe_name = \"Gamma.exe\"\nlicense_file = \"license.txt\"\nicon_file = \"icon.ico\"\n[paf]\ncategory = \"Utilities\"\nshareable = true\n",
     )
     .expect("manifest");
     std::fs::write(dir.join("license.txt"), "MIT License\n").expect("license");
+    // ListPad-shaped icon: a single 16x16 BMP/DIB frame, no PNG frames.
+    let icon = ico_file(&[(
+        16,
+        dib_frame_32(16, &vec![(86, 156, 214, 255); 256], &vec![false; 256]),
+    )]);
+    std::fs::write(dir.join("icon.ico"), &icon).expect("icon");
     let out = dir.join("GammaPortable");
     let (code, text) = run_paf_cli(&[
         "paf-tree".into(),
@@ -152,12 +159,28 @@ fn paf_tree_end_to_end_via_cli() {
         b"note"
     );
     assert_eq!(
-        std::fs::read(out.join("App/AppInfo/License.txt")).expect("license"),
+        std::fs::read(out.join("App/AppInfo/EULA.txt")).expect("license"),
         b"MIT License\n"
     );
     assert!(out.join("App/AppInfo").is_dir());
     assert!(out.join("Data").is_dir());
     assert!(out.join("help.html").is_file());
+    // The unattended-installer contract: root launcher exe (a copy of
+    // the Start executable) and the full icon set, with the PNG sizes
+    // derived from the DIB-only icon.
+    assert_eq!(
+        std::fs::read(out.join("GammaPortable.exe")).expect("root exe"),
+        b"gamma"
+    );
+    assert!(out.join("App/AppInfo/appicon.ico").is_file());
+    let (w, h, _) =
+        png_decode(&std::fs::read(out.join("App/AppInfo/appicon_16.png")).expect("png16"))
+            .expect("decode png16");
+    assert_eq!((w, h), (16, 16));
+    let (w, h, _) =
+        png_decode(&std::fs::read(out.join("App/AppInfo/appicon_32.png")).expect("png32"))
+            .expect("decode png32");
+    assert_eq!((w, h), (32, 32));
 
     // Existing directory refuses without --force, succeeds with it.
     let (code, text) = run_paf_cli(&[
@@ -183,14 +206,20 @@ fn paf_tree_end_to_end_via_cli() {
     ]);
     assert_eq!(code, crimsoninstall::bundle::EXIT_OK);
 
-    // CLI overrides beat the manifest, mirroring pack.
+    // CLI overrides beat the manifest, mirroring pack. The override
+    // renames the app, so the payload must carry the renamed exe —
+    // a Start target outside the payload is a hard error now (the
+    // installer would reject that tree).
+    let payload2 = payload_dir("delta");
+    std::fs::rename(payload2.join("Gamma.exe"), payload2.join("Delta.exe"))
+        .expect("rename payload exe");
     let out2 = dir.join("GammaP2");
     let (code, text) = run_paf_cli(&[
         "paf-tree".into(),
         "--manifest".into(),
         dir.join("installer.toml").to_string_lossy().into(),
         "--payload".into(),
-        payload.to_string_lossy().into(),
+        payload2.to_string_lossy().into(),
         "--out".into(),
         out2.to_string_lossy().into(),
         "--name".into(),
@@ -213,12 +242,12 @@ fn paf_tree_end_to_end_via_cli() {
     assert!(appinfo.contains("BaseAppName=Delta\r\n"));
     assert!(appinfo.contains("PackageVersion=9.9.0.0\r\n"));
     assert!(appinfo.contains("Start=App\\Delta\\Delta.exe\r\n"));
-    // Payload files keep their real names; --exe only changes the
-    // config's exe_name (same override semantics as pack).
-    assert!(out2.join("App/Delta/Gamma.exe").is_file());
+    assert!(out2.join("App/Delta/Delta.exe").is_file());
+    assert!(out2.join("DeltaPortable.exe").is_file());
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&payload);
+    let _ = std::fs::remove_dir_all(&payload2);
 }
 
 #[test]
@@ -307,9 +336,10 @@ fn paf_tree_invoke_installer_end_to_end() {
     let payload = payload_dir("invoke");
     std::fs::write(
         dir.join("installer.toml"),
-        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\n",
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n",
     )
     .expect("manifest");
+    write_test_icon(&dir);
     let out = dir.join("GammaPortable");
     let installer = write_fake_installer(&dir, "fake-installer", true);
 
@@ -359,9 +389,10 @@ fn paf_tree_invoke_installer_failures() {
     let payload = payload_dir("invokeerr");
     std::fs::write(
         dir.join("installer.toml"),
-        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\n",
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n",
     )
     .expect("manifest");
+    write_test_icon(&dir);
     let out = dir.join("GammaPortable");
 
     // Installer exits non-zero: io error, but the tree stays valid.
@@ -394,9 +425,12 @@ fn paf_tree_invoke_installer_failures() {
 fn paf_tree_force_preserves_foreign_files() {
     let dir = std::env::temp_dir().join(format!("ci-paf-tree-force-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
     let payload = payload_dir("forcepayload");
     let cfg = sample_cfg();
     let paf = PafOptions::from_config(&cfg).expect("paf");
+    write_test_icon(&dir);
+    let icon = dir.join("icon.ico");
     let out = dir.join("GammaPortable");
     let report = write_paf_tree(
         Path::new(&out),
@@ -404,7 +438,7 @@ fn paf_tree_force_preserves_foreign_files() {
         &paf,
         Path::new(&payload),
         None,
-        None,
+        Some(&icon),
         false,
     )
     .expect("tree");
@@ -417,7 +451,7 @@ fn paf_tree_force_preserves_foreign_files() {
         &paf,
         Path::new(&payload),
         None,
-        None,
+        Some(&icon),
         true,
     )
     .expect("force rewrite");
@@ -546,7 +580,18 @@ fn paf_tree_writes_png_frames_and_installer_ini() {
         "program_name = \"Gamma\"\nversion = \"3.1\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n[paf]\nclose_exe = \"App\\\\Gamma\\\\helper.exe\"\nclose_name = \"Gamma Helper\"\n",
     )
     .expect("manifest");
-    let icon = ico_file(&[(128, png_blob(128, 7)), (0, png_blob(0, 8))]);
+    let icon = ico_file(&[
+        (
+            16,
+            dib_frame_32(16, &vec![(1, 2, 3, 255); 256], &vec![false; 256]),
+        ),
+        (
+            32,
+            dib_frame_32(32, &vec![(4, 5, 6, 255); 1024], &vec![false; 1024]),
+        ),
+        (128, png_blob(128, 7)),
+        (0, png_blob(0, 8)),
+    ]);
     std::fs::write(dir.join("icon.ico"), &icon).expect("icon");
     let out = dir.join("GammaPortable");
     let (code, text) = run_paf_cli(&[
@@ -576,6 +621,280 @@ fn paf_tree_writes_png_frames_and_installer_ini() {
         png_blob(0, 8).len()
     );
     assert!(out.join("App/AppInfo/appicon.ico").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&payload);
+}
+
+// ------------------------------------------------- unattended installer fix
+
+/// A 32bpp ICO DIB frame (BITMAPINFOHEADER + bottom-up BGRA XOR +
+/// bottom-up 1bpp AND mask) from top-down RGBA pixels and a top-down
+/// transparency mask (`true` = transparent).
+fn dib_frame_32(size: u32, pixels: &[(u8, u8, u8, u8)], transparent: &[bool]) -> Vec<u8> {
+    assert_eq!(pixels.len(), (size * size) as usize);
+    assert_eq!(transparent.len(), (size * size) as usize);
+    let mut v = Vec::new();
+    v.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
+    v.extend_from_slice(&(size as i32).to_le_bytes()); // width
+    v.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // height: XOR + AND
+    v.extend_from_slice(&1u16.to_le_bytes()); // planes
+    v.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    v.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    v.extend_from_slice(&0u32.to_le_bytes()); // image size (unused for ICO)
+    v.extend_from_slice(&0i32.to_le_bytes());
+    v.extend_from_slice(&0i32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // colours used
+    v.extend_from_slice(&0u32.to_le_bytes()); // important colours
+    for y in (0..size).rev() {
+        for x in 0..size {
+            let (r, g, b, a) = pixels[(y * size + x) as usize];
+            v.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    let stride = (size as usize).div_ceil(32) * 4;
+    for y in (0..size).rev() {
+        let mut row = vec![0u8; stride];
+        for x in 0..size {
+            if transparent[(y * size + x) as usize] {
+                row[x as usize / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        v.extend_from_slice(&row);
+    }
+    v
+}
+
+/// Write a minimal complete icon (one 16x16 DIB frame) as
+/// `<dir>/icon.ico` for CLI fixtures.
+fn write_test_icon(dir: &Path) {
+    let icon = ico_file(&[(
+        16,
+        dib_frame_32(16, &vec![(86, 156, 214, 255); 256], &vec![false; 256]),
+    )]);
+    std::fs::write(dir.join("icon.ico"), &icon).expect("icon");
+}
+
+#[test]
+fn dib_frames_decode_to_rgba() {
+    // 2x2, distinct colours, real alpha channel.
+    let pixels = vec![
+        (255, 0, 0, 255),
+        (0, 255, 0, 128),
+        (0, 0, 255, 255),
+        (10, 20, 30, 0),
+    ];
+    let frame = dib_frame_32(2, &pixels, &[false; 4]);
+    let img = crimsoninstall::peres::IcoImage {
+        width: 2,
+        height: 2,
+        color_count: 0,
+        planes: 1,
+        bit_count: 32,
+        data: frame,
+    };
+    let (w, h, rgba) = dib_to_rgba(&img).expect("decode");
+    assert_eq!((w, h), (2, 2));
+    let flat: Vec<u8> = pixels.iter().flat_map(|p| [p.0, p.1, p.2, p.3]).collect();
+    assert_eq!(rgba, flat);
+
+    // All-zero alpha bytes: the AND mask is the transparency.
+    let pixels = vec![(200, 100, 50, 0); 4];
+    let frame = dib_frame_32(2, &pixels, &[true, false, false, true]);
+    let img = crimsoninstall::peres::IcoImage {
+        width: 2,
+        height: 2,
+        color_count: 0,
+        planes: 1,
+        bit_count: 32,
+        data: frame,
+    };
+    let (_, _, rgba) = dib_to_rgba(&img).expect("decode masked");
+    assert_eq!(rgba[3], 0, "masked pixel is transparent");
+    assert_eq!(rgba[7], 255, "unmasked pixel is opaque");
+    assert_eq!(rgba[11], 255);
+    assert_eq!(rgba[15], 0);
+    assert_eq!(&rgba[0..3], &[200, 100, 50], "RGB survives the mask path");
+}
+
+#[test]
+fn png_encode_decode_roundtrip() {
+    let rgba: Vec<u8> = (0..3 * 2 * 4).map(|i| (i * 37 % 256) as u8).collect();
+    let png = png_encode(3, 2, &rgba).expect("encode");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let (w, h, back) = png_decode(&png).expect("decode");
+    assert_eq!((w, h), (3, 2));
+    assert_eq!(back, rgba);
+}
+
+#[test]
+fn appicon_set_derives_required_sizes_from_dib_only_icon() {
+    // The ListPad shape: one 16x16 BMP frame, nothing else.
+    let images = crimsoninstall::peres::parse_ico(&ico_file(&[(
+        16,
+        dib_frame_32(16, &vec![(86, 156, 214, 255); 256], &vec![false; 256]),
+    )]))
+    .expect("ico");
+    let set = appicon_png_set(&images).expect("png set");
+    let names: Vec<&str> = set.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["appicon_16.png", "appicon_32.png"]);
+    for (name, data) in &set {
+        let want = if name.contains("_16") { 16 } else { 32 };
+        let (w, h, rgba) = png_decode(data).expect("decode derived");
+        assert_eq!((w, h), (want, want), "{name}");
+        assert_eq!(&rgba[0..4], &[86, 156, 214, 255], "{name} pixel");
+    }
+}
+
+#[test]
+fn paf_tree_fails_fast_on_unattended_blockers() {
+    let dir = std::env::temp_dir().join(format!("ci-paf-failfast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let payload = payload_dir("failfast");
+    let run = |manifest: &str, out_name: &str| -> (u8, String) {
+        std::fs::write(dir.join("installer.toml"), manifest).expect("manifest");
+        run_paf_cli(&[
+            "paf-tree".into(),
+            "--manifest".into(),
+            dir.join("installer.toml").to_string_lossy().into(),
+            "--payload".into(),
+            payload.to_string_lossy().into(),
+            "--out".into(),
+            dir.join(out_name).to_string_lossy().into(),
+        ])
+    };
+
+    // No icon_file at all: the installer requires the icon set.
+    let (code, text) = run(
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\n",
+        "NoIcon",
+    );
+    assert_eq!(code, crimsoninstall::bundle::EXIT_VERIFY, "output: {text}");
+    assert!(text.contains("icon_file"), "text: {text}");
+
+    // License file named but missing: no more silent skip.
+    write_test_icon(&dir);
+    let (code, text) = run(
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\nlicense_file = \"nope.txt\"\n",
+        "NoLicense",
+    );
+    assert_eq!(code, crimsoninstall::bundle::EXIT_VERIFY, "output: {text}");
+    assert!(text.contains("cannot read license file"), "text: {text}");
+    assert!(text.contains("nope.txt"), "text: {text}");
+
+    // Start target outside the payload area.
+    let (code, text) = run(
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n[paf]\nstart = \"Elsewhere\\\\Gamma.exe\"\n",
+        "BadStart",
+    );
+    assert_eq!(code, crimsoninstall::bundle::EXIT_VERIFY, "output: {text}");
+    assert!(text.contains("start"), "text: {text}");
+
+    // Start target inside the payload area but not in the payload.
+    let (code, text) = run(
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n[paf]\nstart = \"App\\\\Gamma\\\\Missing.exe\"\n",
+        "MissingStart",
+    );
+    assert_eq!(code, crimsoninstall::bundle::EXIT_VERIFY, "output: {text}");
+    assert!(text.contains("Missing.exe"), "text: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&payload);
+}
+
+/// A stand-in installer that never finishes (the CI hang shape).
+fn write_sleeper_installer(dir: &Path, name: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nsleep 60\n").expect("installer");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        p
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, "@echo off\r\nping 127.0.0.1 -n 61 > nul\r\n").expect("installer");
+        p
+    }
+}
+
+/// A stand-in installer that exits 0 but builds nothing.
+fn write_noop_installer(dir: &Path, name: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("installer");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        p
+    }
+    #[cfg(windows)]
+    {
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").expect("installer");
+        p
+    }
+}
+
+#[test]
+fn paf_tree_invoke_installer_timeout_kills_and_reports() {
+    let dir = std::env::temp_dir().join(format!("ci-paf-timeout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let payload = payload_dir("timeout");
+    std::fs::write(
+        dir.join("installer.toml"),
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n",
+    )
+    .expect("manifest");
+    write_test_icon(&dir);
+    let out = dir.join("GammaPortable");
+    let sleeper = write_sleeper_installer(&dir, "sleeper-installer");
+    let mut args = paf_tree_cmd(&dir, &out, &payload);
+    args.push("--invoke-installer".into());
+    args.push(sleeper.to_string_lossy().into());
+    args.push("--installer-timeout-secs".into());
+    args.push("1".into());
+    let started = std::time::Instant::now();
+    let (code, text) = run_paf_cli(&args);
+    let elapsed = started.elapsed();
+    assert_eq!(code, crimsoninstall::bundle::EXIT_IO, "output: {text}");
+    assert!(text.contains("did not finish within 1s"), "text: {text}");
+    assert!(text.contains("still valid"), "text: {text}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "timeout path took {elapsed:?}"
+    );
+    assert!(out.join("App/AppInfo/appinfo.ini").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&payload);
+}
+
+#[test]
+fn paf_tree_invoke_installer_without_output_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("ci-paf-nooutput-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let payload = payload_dir("nooutput");
+    std::fs::write(
+        dir.join("installer.toml"),
+        "program_name = \"Gamma\"\nversion = \"1.0\"\nexe_name = \"Gamma.exe\"\nicon_file = \"icon.ico\"\n",
+    )
+    .expect("manifest");
+    write_test_icon(&dir);
+    let out = dir.join("GammaPortable");
+    let noop = write_noop_installer(&dir, "noop-installer");
+    let mut args = paf_tree_cmd(&dir, &out, &payload);
+    args.push("--invoke-installer".into());
+    args.push(noop.to_string_lossy().into());
+    let (code, text) = run_paf_cli(&args);
+    assert_eq!(code, crimsoninstall::bundle::EXIT_IO, "output: {text}");
+    assert!(text.contains("produced no new .paf.exe"), "text: {text}");
+    assert!(out.join("App/AppInfo/appinfo.ini").is_file());
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&payload);

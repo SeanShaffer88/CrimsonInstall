@@ -16,6 +16,35 @@
 //! directly at the payload exe (the default); apps that leak settings
 //! into `%APPDATA%` need the official PortableApps.com Launcher, which
 //! this module does not replace.
+//!
+//! ## The unattended contract
+//!
+//! Run with the tree directory as its only argument, the official
+//! installer (3.9.22 is the tested version) builds without a GUI and
+//! exits on success — but only when the tree is complete. Its builder
+//! source (shipped inside its own package) shows why: every missing
+//! piece is either an interactive prompt (MessageBox / input box) or
+//! a logged error, and a logged error makes the wizard stop at its
+//! finish page instead of exiting. On a headless runner either way
+//! the process waits forever. The pieces it checks are:
+//!
+//! - an `.exe` at the tree root (the launcher slot; `paf-tree` fills
+//!   it with a copy of the `Start` executable, named `<AppID>.exe`)
+//! - `help.html` at the tree root
+//! - `App\AppInfo\appicon.ico`, `appicon_16.png` and `appicon_32.png`
+//!   (the PNGs are derived from the manifest icon when the `.ico` has
+//!   no PNG frames at those sizes)
+//! - the `[Details] Name` / `AppID` and `[Version] DisplayVersion` /
+//!   `PackageVersion` entries in `appinfo.ini`
+//! - a `[Control] Start` whose target file exists in the tree
+//!
+//! `write_paf_tree` therefore refuses to emit a tree that would send
+//! the installer interactive: anything it cannot generate or verify
+//! is a hard error naming the gap. `--invoke-installer` additionally
+//! runs the installer under a timeout (default
+//! [`DEFAULT_INSTALLER_TIMEOUT_SECS`] seconds) and kills it when the
+//! deadline passes, so a tree that still slips through fails in
+//! minutes, not at the CI job's six-hour limit.
 
 use crate::bundle::{walk_payload, EXIT_IO, EXIT_OK, EXIT_USAGE, EXIT_VERIFY};
 use crate::{json_escape, parse_config, strip_value, InstallerConfig};
@@ -362,6 +391,465 @@ pub fn png_frames_from_ico(images: &[crate::peres::IcoImage]) -> Vec<(String, Ve
     out
 }
 
+/// Icon sizes the PortableApps.com Installer refuses to build
+/// without: it checks for `appicon.ico`, `appicon_16.png` and
+/// `appicon_32.png` in `App\AppInfo` before compiling.
+pub const REQUIRED_ICON_PNG_SIZES: [u32; 2] = [16, 32];
+
+fn le_u16(data: &[u8], off: usize) -> Result<u16, String> {
+    let b = data
+        .get(off..off + 2)
+        .ok_or("icon DIB frame runs past EOF")?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn le_u32(data: &[u8], off: usize) -> Result<u32, String> {
+    let b = data
+        .get(off..off + 4)
+        .ok_or("icon DIB frame runs past EOF")?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn le_i32(data: &[u8], off: usize) -> Result<i32, String> {
+    Ok(le_u32(data, off)? as i32)
+}
+
+/// Decode a BMP/DIB `.ico` frame to `(width, height, RGBA)` with
+/// top-down rows. Supports the uncompressed 8bpp (palette), 24bpp and
+/// 32bpp frames real icon files use. The AND mask supplies the alpha
+/// channel for frames that have none — and for 32bpp frames whose
+/// alpha bytes are all zero, a widespread broken variant that stores
+/// transparency only in the mask.
+pub fn dib_to_rgba(img: &crate::peres::IcoImage) -> Result<(u32, u32, Vec<u8>), String> {
+    let d = &img.data;
+    if d.len() < 40 {
+        return Err("icon DIB frame is too small for a BITMAPINFOHEADER".to_string());
+    }
+    let header_size = le_u32(d, 0)? as usize;
+    if header_size < 40 {
+        return Err(format!(
+            "icon DIB frame has a {header_size}-byte header; expected BITMAPINFOHEADER"
+        ));
+    }
+    let width = le_i32(d, 4)?;
+    let height_raw = le_i32(d, 8)?;
+    if width <= 0 || height_raw == 0 {
+        return Err(format!(
+            "icon DIB frame has invalid dimensions {width}x{height_raw}"
+        ));
+    }
+    // ICO DIBs store XOR + AND bitmaps stacked, so a positive height
+    // is twice the real height and rows are bottom-up.
+    let (height, bottom_up) = if height_raw > 0 {
+        (height_raw / 2, true)
+    } else {
+        (-height_raw, false)
+    };
+    if height <= 0 {
+        return Err(format!("icon DIB frame has invalid height {height_raw}"));
+    }
+    let (width, height) = (width as u32, height as u32);
+    let bit_count = le_u16(d, 14)?;
+    let compression = le_u32(d, 16)?;
+    if compression != 0 {
+        return Err(format!(
+            "icon DIB frame uses compression {compression}; only uncompressed (BI_RGB) frames can be converted"
+        ));
+    }
+    let palette_entries = match bit_count {
+        8 => {
+            let used = le_u32(d, 32)? as usize;
+            if used == 0 {
+                256
+            } else {
+                used
+            }
+        }
+        24 | 32 => 0,
+        other => {
+            return Err(format!(
+                "icon DIB frame is {other}bpp; only 8, 24 or 32bpp frames can be converted to PNG — supply an icon with PNG frames or a 32bpp frame"
+            ))
+        }
+    };
+    let palette_off = header_size;
+    let xor_off = palette_off + palette_entries * 4;
+    let xor_stride = (width as usize * bit_count as usize).div_ceil(32) * 4;
+    let and_stride = (width as usize).div_ceil(32) * 4;
+    let and_off = xor_off + xor_stride * height as usize;
+    if bit_count == 8 && d.len() < xor_off {
+        return Err("icon DIB frame palette runs past EOF".to_string());
+    }
+    if d.len() < and_off {
+        return Err("icon DIB frame pixel data runs past EOF".to_string());
+    }
+    let mask_alpha = |x: u32, y_from_bottom: usize| -> u8 {
+        let byte = d
+            .get(and_off + y_from_bottom * and_stride + (x as usize) / 8)
+            .copied()
+            .unwrap_or(0);
+        if byte & (0x80 >> (x % 8)) != 0 {
+            0
+        } else {
+            255
+        }
+    };
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut any_alpha = false;
+    for y_top in 0..height {
+        let y_src = if bottom_up {
+            (height - 1 - y_top) as usize
+        } else {
+            y_top as usize
+        };
+        for x in 0..width {
+            let out = ((y_top * width + x) * 4) as usize;
+            let row = xor_off + y_src * xor_stride;
+            match bit_count {
+                32 => {
+                    let p = row + (x as usize) * 4;
+                    rgba[out] = d[p + 2];
+                    rgba[out + 1] = d[p + 1];
+                    rgba[out + 2] = d[p];
+                    rgba[out + 3] = d[p + 3];
+                    if d[p + 3] != 0 {
+                        any_alpha = true;
+                    }
+                }
+                24 => {
+                    let p = row + (x as usize) * 3;
+                    rgba[out] = d[p + 2];
+                    rgba[out + 1] = d[p + 1];
+                    rgba[out + 2] = d[p];
+                    rgba[out + 3] = mask_alpha(x, y_src);
+                }
+                _ => {
+                    // 8bpp palette index.
+                    let idx = d[row + x as usize] as usize;
+                    let p = palette_off + idx * 4;
+                    let (b, g, r) = match d.get(p..p + 3) {
+                        Some(px) => (px[0], px[1], px[2]),
+                        None => return Err("icon DIB palette index out of range".to_string()),
+                    };
+                    rgba[out] = r;
+                    rgba[out + 1] = g;
+                    rgba[out + 2] = b;
+                    rgba[out + 3] = mask_alpha(x, y_src);
+                }
+            }
+        }
+    }
+    if bit_count == 32 && !any_alpha {
+        // Alpha bytes all zero: the AND mask is the real transparency.
+        for y_top in 0..height {
+            let y_src = if bottom_up {
+                (height - 1 - y_top) as usize
+            } else {
+                y_top as usize
+            };
+            for x in 0..width {
+                let out = ((y_top * width + x) * 4) as usize;
+                rgba[out + 3] = mask_alpha(x, y_src);
+            }
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Nearest-neighbour scale of an RGBA buffer. Crude, but icons are
+/// small and the result only feeds the installer's header and the
+/// platform menu.
+fn scale_rgba(width: u32, height: u32, rgba: &[u8], target_w: u32, target_h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (target_w * target_h * 4) as usize];
+    for y in 0..target_h {
+        let sy = (y * height / target_h) as usize;
+        for x in 0..target_w {
+            let sx = (x * width / target_w) as usize;
+            let src = (sy * width as usize + sx) * 4;
+            let dst = ((y * target_w + x) * 4) as usize;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    out
+}
+
+/// Adler-32, the zlib trailer checksum (hand-rolled, like the rest).
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(4096) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crate::bundle::crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an RGBA buffer (top-down rows, 4 bytes per pixel) as a PNG:
+/// 8-bit RGBA, filter 0 per scanline, IDAT is a zlib stream around
+/// this crate's own DEFLATE encoder.
+pub fn png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let stride = (width as usize).checked_mul(4).ok_or("icon too wide")?;
+    let expected = stride
+        .checked_mul(height as usize)
+        .ok_or("icon too large")?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "PNG encode: {width}x{height} needs {expected} RGBA bytes, got {}",
+            rgba.len()
+        ));
+    }
+    let mut raw = Vec::with_capacity(expected + height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    let mut idat = vec![0x78, 0x9C];
+    idat.extend_from_slice(&crate::deflate::deflate(&raw));
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = Vec::with_capacity(idat.len() + 64);
+    png.extend_from_slice(&PNG_MAGIC);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, no interlace
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &idat);
+    png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+/// Decode a PNG (8-bit, colour types 0/2/3/4/6) to `(width, height,
+/// RGBA)`. Used to derive the installer's required icon sizes from a
+/// PNG frame at some other size. The IDAT zlib stream is unwrapped
+/// and inflated with this crate's own decoder; all five PNG row
+/// filters are reversed.
+pub fn png_decode(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if !data.starts_with(&PNG_MAGIC) {
+        return Err("not a PNG file".to_string());
+    }
+    let be_u32 = |b: &[u8]| -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+    let mut pos = 8usize;
+    let (mut width, mut height, mut bit_depth, mut color_type) = (0u32, 0u32, 0u8, 0u8);
+    let mut palette: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    while pos + 8 <= data.len() {
+        let len = be_u32(&data[pos..pos + 4]) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let body = data
+            .get(pos + 8..pos + 8 + len)
+            .ok_or("PNG chunk runs past EOF")?;
+        match kind {
+            b"IHDR" => {
+                if body.len() < 13 {
+                    return Err("PNG IHDR is too small".to_string());
+                }
+                width = be_u32(&body[0..4]);
+                height = be_u32(&body[4..8]);
+                bit_depth = body[8];
+                color_type = body[9];
+            }
+            b"PLTE" => palette = body.to_vec(),
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 8 + len + 4;
+    }
+    if width == 0 || height == 0 || idat.is_empty() {
+        return Err("PNG has no IHDR or no IDAT".to_string());
+    }
+    if bit_depth != 8 {
+        return Err(format!(
+            "PNG icon frame is {bit_depth}-bit; only 8-bit frames can be converted"
+        ));
+    }
+    let channels: usize = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        other => return Err(format!("PNG icon frame uses colour type {other}")),
+    };
+    // IDAT is a zlib stream: 2-byte header, raw DEFLATE, Adler-32.
+    if idat.len() < 6 || idat[0] & 0x0F != 8 {
+        return Err("PNG IDAT is not a zlib stream".to_string());
+    }
+    let raw = crate::deflate::inflate(&idat[2..idat.len() - 4])
+        .map_err(|e| format!("PNG IDAT inflate failed: {e}"))?;
+    let stride = width as usize * channels;
+    if raw.len() < (stride + 1) * height as usize {
+        return Err("PNG pixel data is truncated".to_string());
+    }
+    // Reverse the per-row filters (bpp = channels at 8-bit depth).
+    let mut pixels = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        let filter = raw[y * (stride + 1)];
+        let row = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
+        // Copy the previous row so the current row can be written
+        // while it is being unfiltered (icons are tiny; this is the
+        // simple shape).
+        let prev: Option<Vec<u8>> = if y == 0 {
+            None
+        } else {
+            Some(pixels[(y - 1) * stride..y * stride].to_vec())
+        };
+        let out_row = &mut pixels[y * stride..(y + 1) * stride];
+        for x in 0..stride {
+            let a = if x >= channels {
+                out_row[x - channels]
+            } else {
+                0
+            };
+            let b = prev.as_ref().map_or(0, |p| p[x]);
+            let c = if x >= channels {
+                prev.as_ref().map_or(0, |p| p[x - channels])
+            } else {
+                0
+            };
+            let predictor = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u16 + b as u16) / 2) as u8,
+                4 => {
+                    let p = a as i32 + b as i32 - c as i32;
+                    let (pa, pb, pc) = (
+                        (p - a as i32).abs(),
+                        (p - b as i32).abs(),
+                        (p - c as i32).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                other => return Err(format!("PNG row uses unknown filter {other}")),
+            };
+            out_row[x] = row[x].wrapping_add(predictor);
+        }
+    }
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for i in 0..(width * height) as usize {
+        let src = i * channels;
+        let dst = i * 4;
+        match color_type {
+            0 => {
+                rgba[dst] = pixels[src];
+                rgba[dst + 1] = pixels[src];
+                rgba[dst + 2] = pixels[src];
+                rgba[dst + 3] = 255;
+            }
+            2 => {
+                rgba[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+                rgba[dst + 3] = 255;
+            }
+            3 => {
+                let idx = pixels[src] as usize * 3;
+                let px = palette
+                    .get(idx..idx + 3)
+                    .ok_or("PNG palette index out of range")?;
+                rgba[dst..dst + 3].copy_from_slice(px);
+                rgba[dst + 3] = 255;
+            }
+            4 => {
+                rgba[dst] = pixels[src];
+                rgba[dst + 1] = pixels[src];
+                rgba[dst + 2] = pixels[src];
+                rgba[dst + 3] = pixels[src + 1];
+            }
+            _ => {
+                rgba[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+            }
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Decode one icon frame (PNG or DIB) to RGBA.
+fn frame_to_rgba(img: &crate::peres::IcoImage) -> Result<(u32, u32, Vec<u8>), String> {
+    if img.data.starts_with(&PNG_MAGIC) {
+        png_decode(&img.data)
+    } else {
+        dib_to_rgba(img)
+    }
+}
+
+/// Derive `appicon_<want>.png` from the icon's frames at other
+/// sizes: an exact-size frame wins, then the smallest larger frame,
+/// then the largest smaller one; the chosen frame is decoded and
+/// scaled.
+fn derive_icon_png(images: &[crate::peres::IcoImage], want: u32) -> Result<Vec<u8>, String> {
+    let frame_width = |img: &crate::peres::IcoImage| -> u32 {
+        if img.width == 0 {
+            256
+        } else {
+            img.width as u32
+        }
+    };
+    let mut frames: Vec<&crate::peres::IcoImage> = images.iter().collect();
+    if frames.is_empty() {
+        return Err(format!(
+            "the icon has no frame that can supply appicon_{want}.png: the PortableApps.com Installer requires it, so the icon needs a PNG or BMP/DIB frame"
+        ));
+    }
+    frames.sort_by_key(|i| {
+        let w = frame_width(i);
+        (
+            std::cmp::Reverse(w == want),
+            w < want,
+            if w >= want { w } else { u32::MAX - w },
+        )
+    });
+    let img = frames[0];
+    let (w, h, rgba) = frame_to_rgba(img)
+        .map_err(|e| format!("cannot derive appicon_{want}.png from the icon: {e}"))?;
+    if w == want && h == want {
+        png_encode(w, h, &rgba)
+    } else {
+        let scaled = scale_rgba(w, h, &rgba, want, want);
+        png_encode(want, want, &scaled)
+    }
+}
+
+/// The full PNG set for `App\AppInfo`: every PNG frame of the icon,
+/// plus derived `appicon_16.png` / `appicon_32.png` when the icon has
+/// no PNG frame at those sizes (the installer will not build without
+/// them — see the module docs). Errors name the gap instead of
+/// emitting an incomplete set.
+pub fn appicon_png_set(
+    images: &[crate::peres::IcoImage],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = png_frames_from_ico(images);
+    for want in REQUIRED_ICON_PNG_SIZES {
+        let name = format!("appicon_{want}.png");
+        if out.iter().any(|(n, _)| n == &name) {
+            continue;
+        }
+        let png = derive_icon_png(images, want)?;
+        out.push((name, png));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 /// Generate the root `help.html` the PortableApps.com Installer expects
 /// to find in the app folder. Minimal on purpose.
 pub fn help_html(cfg: &InstallerConfig, paf: &PafOptions) -> String {
@@ -392,24 +880,58 @@ pub struct PafTreeReport {
     pub appinfo: PathBuf,
 }
 
+/// Resolve `[Control] Start` to the payload-relative path it points
+/// at (`App\<base_app_name>\<rest>` -> `<rest>`). The official
+/// installer errors out when the Start target is not in the tree, so
+/// anything outside the payload area is rejected here instead, with
+/// the reason.
+fn start_payload_rel(paf: &PafOptions) -> Result<String, String> {
+    let start = paf.start.replace('\\', "/");
+    let parts: Vec<&str> = start.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3
+        || !parts[0].eq_ignore_ascii_case("App")
+        || !parts[1].eq_ignore_ascii_case(&paf.base_app_name)
+    {
+        return Err(format!(
+            "[paf] start {:?} does not point into App\\{}\\ (the payload area); the PortableApps.com Installer requires the Start target to be a file in the tree — point start at the payload executable",
+            paf.start, paf.base_app_name
+        ));
+    }
+    Ok(parts[2..].join("/"))
+}
+
 /// Write the PortableApps.com Format tree for a project:
 ///
 /// ```text
 /// <out>/
+///   <AppID>.exe                    (copy of the Start executable: the
+///                                   root launcher slot the official
+///                                   installer requires)
 ///   App/AppInfo/appinfo.ini
-///   App/AppInfo/appicon.ico        (when the manifest sets icon_file)
-///   App/AppInfo/appicon_<w>.png    (PNG frames of that icon)
+///   App/AppInfo/appicon.ico
+///   App/AppInfo/appicon_<w>.png    (PNG frames of the icon, with
+///                                   appicon_16.png / appicon_32.png
+///                                   derived when the icon lacks them)
 ///   App/AppInfo/installer.ini      (when [paf] close_exe is set)
-///   App/AppInfo/License.txt        (when the manifest's license file exists)
+///   App/AppInfo/EULA.txt           (the manifest's license file)
 ///   App/<base_app_name>/...        (the payload)
 ///   Data/                          (empty; the app's settings dir)
 ///   help.html
 /// ```
 ///
+/// The tree is generated to the unattended contract in the module
+/// docs: everything the official installer checks for is present, and
+/// anything that cannot be generated or verified (no `icon_file`, an
+/// icon with no usable frame, an unreadable license file, a `Start`
+/// target outside the payload) is a hard error before anything is
+/// written — never a tree that sends the installer interactive.
+///
 /// Refuses to write into an existing directory unless `force` is set;
-/// with `force` it creates/overwrites its own files and leaves anything
-/// else in place. The icon is validated with the same `.ico` parser
-/// `pack` uses before it is copied.
+/// with `force` it creates/overwrites its own files and leaves
+/// anything else in place (a root `<AppID>.exe` whose bytes differ
+/// from the Start executable is assumed to be a real launcher placed
+/// there on purpose and is left alone). The icon is validated with
+/// the same `.ico` parser `pack` uses before it is copied.
 pub fn write_paf_tree(
     out: &Path,
     cfg: &InstallerConfig,
@@ -427,12 +949,46 @@ pub fn write_paf_tree(
             out.display()
         ));
     }
+    // ---- Validate and prepare everything before writing a byte. ----
+    let entries = walk_payload(payload_dir).map_err(|e| format!("payload walk: {e}"))?;
+    let start_rel = start_payload_rel(paf)?;
+    let start_entry = entries
+        .iter()
+        .find(|(rel, _)| rel.eq_ignore_ascii_case(&start_rel))
+        .ok_or_else(|| {
+            format!(
+                "[paf] start {:?} points at payload file {start_rel:?}, which is not in {}; the PortableApps.com Installer requires the Start target to exist in the tree",
+                paf.start,
+                payload_dir.display()
+            )
+        })?;
+    let start_bytes = start_entry.1.clone();
+    let Some(icon) = icon_path else {
+        return Err(
+            "the manifest sets no icon_file, but the PortableApps.com Installer requires App\\AppInfo\\appicon.ico, appicon_16.png and appicon_32.png and will not build without them; set icon_file in installer.toml"
+                .to_string(),
+        );
+    };
+    let icon_raw =
+        fs::read(icon).map_err(|e| format!("cannot read icon {}: {e}", icon.display()))?;
+    let icon_images =
+        crate::peres::parse_ico(&icon_raw).map_err(|e| format!("icon {}: {e}", icon.display()))?;
+    let icon_pngs =
+        appicon_png_set(&icon_images).map_err(|e| format!("icon {}: {e}", icon.display()))?;
+    let license_text = match license_path {
+        Some(path) => Some(
+            fs::read_to_string(path)
+                .map_err(|e| format!("cannot read license file {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    // ---- Write the tree. ----
     let app_info = out.join("App").join("AppInfo");
     let base_app = out.join("App").join(&paf.base_app_name);
     for dir in [&app_info, &base_app, &out.join("Data")] {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let entries = walk_payload(payload_dir).map_err(|e| format!("payload walk: {e}"))?;
     for (rel, data) in &entries {
         let dest = base_app.join(rel);
         if let Some(parent) = dest.parent() {
@@ -447,30 +1003,37 @@ pub fn write_paf_tree(
     let help_path = out.join("help.html");
     fs::write(&help_path, help_html(cfg, paf))
         .map_err(|e| format!("cannot write {}: {e}", help_path.display()))?;
-    if let Some(icon) = icon_path {
-        let raw =
-            fs::read(icon).map_err(|e| format!("cannot read icon {}: {e}", icon.display()))?;
-        let images =
-            crate::peres::parse_ico(&raw).map_err(|e| format!("icon {}: {e}", icon.display()))?;
-        let dest = app_info.join("appicon.ico");
-        fs::write(&dest, &raw).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        for (name, data) in png_frames_from_ico(&images) {
-            let dest = app_info.join(&name);
-            fs::write(&dest, data).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        }
+    let dest = app_info.join("appicon.ico");
+    fs::write(&dest, &icon_raw).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    for (name, data) in &icon_pngs {
+        let dest = app_info.join(name);
+        fs::write(&dest, data).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
     }
     if let Some(ini) = installer_ini(paf) {
         let dest = app_info.join("installer.ini");
         fs::write(&dest, ini).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
     }
-    if let Some(license) = license_path {
-        if let Ok(text) = fs::read_to_string(license) {
-            let dest = app_info.join("License.txt");
-            fs::write(&dest, text).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    if let Some(text) = &license_text {
+        // EULA.txt is the slot the official installer reads the
+        // license agreement from (App\AppInfo\EULA.txt).
+        let dest = app_info.join("EULA.txt");
+        fs::write(&dest, text).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    }
+    // The root launcher slot: the installer requires an .exe at the
+    // tree root. Fill it with a copy of the Start executable unless a
+    // different file already sits there (a real launcher, on a
+    // --force re-run) — that file satisfies the requirement as-is.
+    let root_exe = out.join(format!("{}.exe", paf.appid));
+    match fs::read(&root_exe) {
+        Ok(existing) if existing != start_bytes => {}
+        _ => {
+            fs::write(&root_exe, &start_bytes)
+                .map_err(|e| format!("cannot write {}: {e}", root_exe.display()))?;
         }
     }
-    // Verify: appinfo.ini must read back with the required lines, and
-    // the payload file count must match what was walked.
+    // Verify: appinfo.ini must read back with the required lines, the
+    // payload file count must match what was walked, and the files
+    // the installer checks for must be on disk.
     let reread = fs::read_to_string(&appinfo_path)
         .map_err(|e| format!("verify {}: {e}", appinfo_path.display()))?;
     if !reread.contains("[Format]")
@@ -489,6 +1052,20 @@ pub fn write_paf_tree(
             written.len(),
             entries.len()
         ));
+    }
+    for required in [
+        app_info.join("appicon.ico"),
+        app_info.join("appicon_16.png"),
+        app_info.join("appicon_32.png"),
+        root_exe.clone(),
+        base_app.join(&start_rel),
+    ] {
+        if !required.is_file() {
+            return Err(format!(
+                "paf-tree verification failed: {} missing — the PortableApps.com Installer requires it",
+                required.display()
+            ));
+        }
     }
     Ok(PafTreeReport {
         out: out.to_path_buf(),
@@ -520,6 +1097,10 @@ Usage:\n\
              --invoke-installer <PortableApps.comInstaller.exe>\n\
                  run the official installer on the tree right away and\n\
                  report the .paf.exe it produced\n\
+             --installer-timeout-secs N\n\
+                 kill the installer after N seconds (default 600;\n\
+                 0 = wait forever). The installer blocks indefinitely\n\
+                 on an incomplete tree, so keep this bounded in CI.\n\
              --force (write into an existing directory) --json\n\
 Exit codes: 0 ok, 2 usage, 3 verification failed, 4 io error\n"
 }
@@ -536,21 +1117,85 @@ pub fn run_paf_cli(args: &[String]) -> (u8, String) {
     run_paf_tree(&args[1..])
 }
 
+/// Default ceiling for `--invoke-installer`: generous for a large
+/// payload's compression pass, short enough to fail a CI step in
+/// minutes instead of at the job limit when the installer blocks on
+/// a prompt or its error finish page.
+pub const DEFAULT_INSTALLER_TIMEOUT_SECS: u64 = 600;
+
 /// Run the official PortableApps.com Installer on a generated tree.
 /// The installer is invoked with the tree directory as its only
 /// argument and decides its own output filename.
-fn invoke_paf_installer(installer: &Path, out: &Path) -> Result<(), String> {
-    let status = std::process::Command::new(installer)
+///
+/// The wait is bounded by `timeout_secs` (0 = wait forever, the old
+/// behaviour): a tree the installer finds incomplete makes it prompt
+/// or park on its finish page, which on a headless runner otherwise
+/// hangs until the CI job is killed hours later. On timeout the
+/// installer is killed and the error says where to look.
+fn invoke_paf_installer(installer: &Path, out: &Path, timeout_secs: u64) -> Result<(), String> {
+    let mut child = std::process::Command::new(installer)
         .arg(out)
-        .status()
+        .spawn()
         .map_err(|e| format!("cannot run installer {}: {e}", installer.display()))?;
-    if !status.success() {
-        return Err(format!(
-            "installer {} failed: {status}",
-            installer.display()
-        ));
+    let deadline = if timeout_secs > 0 {
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
+    } else {
+        None
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "installer {} failed: {status}",
+                    installer.display()
+                ));
+            }
+            Ok(None) => {
+                if let Some(deadline) = deadline {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "installer {} did not finish within {timeout_secs}s and was killed. The PortableApps.com Installer only blocks like this when the tree is missing something it prompts for — or errors on, then waits at its finish page: check for an .exe at the tree root, help.html, App\\AppInfo\\appicon.ico + appicon_16.png + appicon_32.png, the required appinfo.ini entries ([Details] Name/AppID, [Version] DisplayVersion/PackageVersion), and a [Control] Start target that exists in the tree",
+                            installer.display()
+                        ));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot wait on installer {}: {e}",
+                    installer.display()
+                ))
+            }
+        }
     }
-    Ok(())
+}
+
+/// True when the manifest's top-level section (before the first
+/// `[header]`) sets `license_file` explicitly — the distinction
+/// between "the project stated a license" and "the default name was
+/// never shipped".
+fn manifest_sets_license_file(manifest_text: &str) -> bool {
+    for raw in manifest_text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            if line[..eq].trim() == "license_file" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `*.paf.exe` files next to the tree (the PA.c Installer writes its
@@ -582,6 +1227,7 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
     let mut json = false;
     let mut force = false;
     let mut invoke_installer: Option<String> = None;
+    let mut installer_timeout_secs: u64 = DEFAULT_INSTALLER_TIMEOUT_SECS;
     let mut o_name: Option<String> = None;
     let mut o_version: Option<String> = None;
     let mut o_exe: Option<String> = None;
@@ -654,6 +1300,21 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                 Ok(v) => invoke_installer = Some(v),
                 Err(e) => return e,
             },
+            "--installer-timeout-secs" => match value(&mut i, flag) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) => installer_timeout_secs = n,
+                    Err(_) => {
+                        return (
+                            EXIT_USAGE,
+                            format!(
+                                "--installer-timeout-secs needs a whole number of seconds, got {v:?}\n{}",
+                                paf_usage()
+                            ),
+                        )
+                    }
+                },
+                Err(e) => return e,
+            },
             "--force" => force = true,
             "--json" => json = true,
             _ => return (EXIT_USAGE, paf_usage().to_string()),
@@ -713,10 +1374,31 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
     }
 
     // License and icon resolve relative to the manifest, as in pack.
-    let license_path = manifest_path
+    // The builder does not require a EULA, so a license file that is
+    // simply absent (a default `license.txt` the project never
+    // shipped) just means no EULA.txt. A manifest that explicitly
+    // names a license_file which cannot be read is a hard error
+    // instead: silently dropping a stated license is how a package
+    // ships without one.
+    let license_candidate = manifest_path
         .parent()
         .map(|d| d.join(&cfg.license_file))
         .unwrap_or_else(|| PathBuf::from(&cfg.license_file));
+    let license_path = match fs::read_to_string(&license_candidate) {
+        Ok(_) => Some(license_candidate),
+        Err(e) => {
+            if manifest_sets_license_file(&manifest_text) {
+                return (
+                    EXIT_VERIFY,
+                    format!(
+                        "cannot read license file {}: {e}",
+                        license_candidate.display()
+                    ),
+                );
+            }
+            None
+        }
+    };
     let icon_path = if cfg.icon_file.is_empty() {
         None
     } else {
@@ -732,7 +1414,7 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
         &cfg,
         &paf,
         Path::new(&payload_dir),
-        Some(&license_path),
+        license_path.as_deref(),
         icon_path.as_deref(),
         force,
     ) {
@@ -743,7 +1425,9 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
             let mut paf_files: Vec<PathBuf> = Vec::new();
             if let Some(installer) = &invoke_installer {
                 let existing = find_paf_outputs(&report.out);
-                if let Err(e) = invoke_paf_installer(Path::new(installer), &report.out) {
+                if let Err(e) =
+                    invoke_paf_installer(Path::new(installer), &report.out, installer_timeout_secs)
+                {
                     return (
                         EXIT_IO,
                         format!(
@@ -756,6 +1440,16 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                     .into_iter()
                     .filter(|p| !existing.contains(p))
                     .collect();
+                if paf_files.is_empty() {
+                    return (
+                        EXIT_IO,
+                        format!(
+                            "installer {installer} exited successfully but produced no new .paf.exe next to {} — the build did not happen (check the installer's log and the tree's App\\AppInfo contents)\n(the PAF tree at {} is still valid)",
+                            report.out.display(),
+                            report.out.display()
+                        ),
+                    );
+                }
             }
             let invoked = invoke_installer.is_some();
             if json {
@@ -770,7 +1464,7 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                 (
                     EXIT_OK,
                     format!(
-                        "{{\"ok\":true,\"out\":\"{}\",\"appid\":\"{}\",\"name\":\"{}\",\"package_version\":\"{}\",\"payload_files\":{},\"appinfo\":\"{}\",\"start\":\"{}\",\"invoked\":{},\"installer\":{},\"paf_files\":[{}]}}",
+                        "{{\"ok\":true,\"out\":\"{}\",\"appid\":\"{}\",\"name\":\"{}\",\"package_version\":\"{}\",\"payload_files\":{},\"appinfo\":\"{}\",\"start\":\"{}\",\"invoked\":{},\"installer\":{},\"installer_timeout_secs\":{},\"paf_files\":[{}]}}",
                         json_escape(&report.out.to_string_lossy()),
                         json_escape(&report.appid),
                         json_escape(&report.name),
@@ -780,6 +1474,7 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                         json_escape(&paf.start),
                         invoked,
                         installer_json,
+                        installer_timeout_secs,
                         files.join(","),
                     ),
                 )
@@ -792,13 +1487,9 @@ fn run_paf_tree(args: &[String]) -> (u8, String) {
                     report.payload_files,
                 );
                 if invoked {
-                    if paf_files.is_empty() {
-                        s.push_str("\nInstaller ran; no new .paf.exe found next to the tree");
-                    } else {
-                        s.push_str("\nPAF packages:");
-                        for p in &paf_files {
-                            s.push_str(&format!("\n  {}", p.display()));
-                        }
+                    s.push_str("\nPAF packages:");
+                    for p in &paf_files {
+                        s.push_str(&format!("\n  {}", p.display()));
                     }
                 } else {
                     s.push_str(&format!(
