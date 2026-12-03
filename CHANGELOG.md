@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-02
+
 - **`paf-tree` trees are now installer-complete, and `--invoke-installer`
   can no longer hang forever.** Analysis of the official PortableApps.com
   Installer 3.9.22 (its builder source ships inside its own package)
