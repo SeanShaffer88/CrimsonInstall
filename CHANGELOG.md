@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-05
+
 - **Transactional installs:** any failure after extraction (install.json,
   registry writes, shortcuts, Run entry) now rolls back everything this run
   created — files, install.json, registry values (restored to their previous
