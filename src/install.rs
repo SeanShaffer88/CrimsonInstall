@@ -192,6 +192,7 @@ pub fn restore_log(log: &RestoreLog) {
 /// `skip_unchanged` (delta upgrades) is consulted per file with the
 /// destination path and payload bytes; returning true leaves an
 /// identical pre-existing file untouched.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_payload_ctx(
     blob: &[u8],
     target: &Path,
