@@ -507,15 +507,45 @@ fn embed_windows_resources(
         return;
     }
     let obj = out_dir.join("resources.o");
-    let windres = if cfg!(windows) {
-        "windres"
-    } else {
-        match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-            Ok("aarch64") => "aarch64-w64-mingw32-windres",
-            _ => "x86_64-w64-mingw32-windres",
+    // Pick a windres that emits COFF for the target arch. On Windows the
+    // plain `windres` (x64) is wrong for aarch64; use llvm-windres from
+    // rustup's llvm-tools when available, else skip resources with a
+    // warning (the build still succeeds).
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let (windres, extra): (String, Vec<String>) = if cfg!(windows) {
+        if arch == "aarch64" {
+            let sysroot = std::process::Command::new("rustc")
+                .args(["--print", "sysroot"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string());
+            match sysroot {
+                Some(root) => {
+                    let exe = std::path::Path::new(&root)
+                        .join("lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-windres.exe");
+                    if exe.exists() {
+                        (exe.to_string_lossy().into_owned(), vec!["--target=aarch64-pc-windows-msvc".to_string()])
+                    } else {
+                        println!("cargo:warning=llvm-windres not found; arm64 resources not embedded");
+                        return;
+                    }
+                }
+                None => {
+                    println!("cargo:warning=rustc sysroot unknown; arm64 resources not embedded");
+                    return;
+                }
+            }
+        } else {
+            ("windres".to_string(), Vec::new())
         }
+    } else if arch == "aarch64" {
+        ("aarch64-w64-mingw32-windres".to_string(), Vec::new())
+    } else {
+        ("x86_64-w64-mingw32-windres".to_string(), Vec::new())
     };
-    let status = std::process::Command::new(windres)
+    let status = std::process::Command::new(&windres)
+        .args(&extra)
         .args([
             rc_path.to_string_lossy().as_ref(),
             "-O",
