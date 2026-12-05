@@ -27,8 +27,8 @@ exercise different code paths and different registry roots.
 
 1. Double-click the Setup exe.
    **Expected:** the window opens centered, charcoal background, white
-   text on the dark background (no white boxes behind labels), crimson
-   Continue button, "Built by Sean Shaffer" header (unless the project
+   text on the dark background (no white boxes behind labels), red
+   `#ff8172` Continue button with charcoal text, "Built by Sean Shaffer" header (unless the project
    config sets `built_by = ""`), program name shown with the tagline
    under it in smaller text (wrapped, not cut off) and the version on
    its own line under the tagline. For a packed project installer, the
@@ -39,8 +39,8 @@ exercise different code paths and different registry roots.
    **Back** returns to View 1. (There is no license link on View 1 —
    it was removed in v0.7.1.)
 3. Continue → View 2. Leave scope on **Per-user**.
-   **Expected:** the selected scope radio shows a solid crimson dot and
-   each checked box shows a white check on crimson (v0.7.1 checks);
+   **Expected:** the selected scope radio shows a solid `#ff8172` dot and
+   each checked box shows a charcoal check on `#ff8172`;
    install path shows
    `%LocalAppData%\Programs\<Program>`; no UAC prompt appears at any
    point in this run.

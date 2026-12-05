@@ -550,7 +550,7 @@ mod gui {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const BG: u32 = 0x001E1A1A; // COLORREF 0x00BBGGRR for #1A1A1E
-    const CRIMSON: u32 = 0x00361EAC; // #AC1E36 (darkened in v0.7.1; #DC2645 read as pink)
+    const CRIMSON: u32 = 0x007281FF; // COLORREF 0x00BBGGRR for #ff8172
     const WHITE: u32 = 0x00FFFFFF;
     const GRAY: u32 = 0x00B8B3AD;
     const SURFACE: u32 = 0x002E2A2A; // #2A2A2E, plain-button fill
@@ -1847,6 +1847,7 @@ mod gui {
                 match id {
                     ID_CONTINUE | ID_INSTALL | ID_DONE | ID_WARN_OVERWRITE => {
                         FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
+                        SetTextColor(dis.hDC, BG);
                         DrawTextW(
                             dis.hDC,
                             buf.as_ptr(),
@@ -1927,7 +1928,7 @@ mod gui {
                                 DeleteObject(pen2);
                             }
                         } else if checked {
-                            // Crimson box with a white check mark.
+                            // Crimson box with a charcoal check mark.
                             let pen = CreatePen(PS_SOLID, 1, CRIMSON);
                             let old_pen = SelectObject(dis.hDC, pen);
                             let old_brush = SelectObject(dis.hDC, st.crimson_brush);
@@ -1935,7 +1936,7 @@ mod gui {
                             SelectObject(dis.hDC, old_brush);
                             SelectObject(dis.hDC, old_pen);
                             DeleteObject(pen);
-                            let pen2 = CreatePen(PS_SOLID, 2, WHITE);
+                            let pen2 = CreatePen(PS_SOLID, 2, BG);
                             let old_pen2 = SelectObject(dis.hDC, pen2);
                             MoveToEx(dis.hDC, g.left + 4, g.top + 10, std::ptr::null_mut());
                             LineTo(dis.hDC, g.left + 8, g.top + 15);

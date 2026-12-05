@@ -3,7 +3,7 @@
 | Brief requirement | Implementation | Where |
 |---|---|---|
 | Native Windows 11 x64, static, zero runtime deps | Rust + windows-sys 0.59 only; `+crt-static` for windows-gnu (`.cargo/config.toml`) | `Cargo.toml` |
-| Charcoal + crimson, compact centered single window | `#1A1A1E` bg, `#AC1E36` owner-draw primaries, centered 540×430, minimal chrome + DWM dark title bar | `src/main.rs` gui |
+| Charcoal + red, compact centered single window | `#1A1A1E` bg, `#ff8172` owner-draw primaries with charcoal captions, centered 540×430, minimal chrome + DWM dark title bar | `src/main.rs` gui |
 | Single-view transitions, no sidebar | Control groups shown/hidden in the same window | `src/main.rs` gui |
 | Header "Built by Sean Shaffer" | View 1 header static, crimson | View 1 |
 | Dynamic program name/version/tagline | Generated constants from `installer.toml` | `build.rs`, `src/config.rs` |

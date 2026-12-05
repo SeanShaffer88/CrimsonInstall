@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Updated the installer accent to red `#ff8172`, with charcoal primary
+  button captions and checkbox marks for readable contrast.
+
 ## [0.9.0] - 2026-12-04
 
 - **Installer languages.** The window's own text is built in for 10
