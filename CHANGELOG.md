@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+- **Installer languages.** The window's own text is built in for 10
+  languages (en, es, fr, de, it, pt-BR, ru, ja, ko, zh-Hans). A manifest
+  lists the ones to offer with `languages = "..."`; with two or more,
+  the welcome view gets a language button, and the window starts in the
+  Windows display language when it is offered. `tagline`,
+  `success_message`, `failure_message` and `window_title` take
+  `key.<lang>` overrides. New CLI flag `--lang <code>`.
+- **`[[post_install]]` steps.** Run a payload program after a
+  successful install, with `{lang}` / `{install_dir}` in its arguments.
+  A step with a `label` is an optional checkbox; `detect_paths` /
+  `detect_on_path` skip it (and say so) when what it provides is already
+  on the machine. A failed step is logged and reported without undoing
+  the install. New CLI flag `--optional all|none|<i,j>`; silent installs
+  run optional steps only when named. Still no network code in
+  CrimsonInstall itself.
+- Progress, result and warning texts in the window are now translated
+  too; `--json` install results include `language` and
+  `post_install_failures`.
+
 ## [0.8.1] - 2026-12-02
 
 - **`paf-tree` trees are now installer-complete, and `--invoke-installer`

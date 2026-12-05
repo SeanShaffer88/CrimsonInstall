@@ -69,6 +69,32 @@ fn effective_options(cli: &Cli, cfg: &crimsoninstall::InstallerConfig) -> Instal
     opts
 }
 
+/// The installer language: `--lang`, else the Windows language when the
+/// installer offers it, else the first offered language (else English).
+fn initial_lang(cfg: &crimsoninstall::InstallerConfig, requested: Option<&str>) -> String {
+    if let Some(l) = requested {
+        return l.to_string();
+    }
+    #[cfg(windows)]
+    let system = crimsoninstall::win::system_language();
+    #[cfg(not(windows))]
+    let system: Option<&str> = None;
+    if cfg.languages.is_empty() {
+        return system.unwrap_or("en").to_string();
+    }
+    crimsoninstall::i18n::pick_initial(&cfg.languages, system)
+}
+
+/// Extra relaunch arguments that carry the language and the optional
+/// post-install choice into the elevated process.
+fn post_install_args(lang: &str, chosen: &[bool]) -> String {
+    format!(
+        " --lang {} --optional {}",
+        lang,
+        crimsoninstall::install::post_install_spec(chosen)
+    )
+}
+
 fn run_cli(cli: &Cli) -> ExitCode {
     let cfg = config::active().cfg.clone();
     let (local, pf) = base_dirs();
@@ -83,6 +109,18 @@ fn run_cli(cli: &Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Install => {
+            let lang = initial_lang(&cfg, cli.lang.as_deref());
+            let chosen = match crimsoninstall::install::post_install_selection(
+                &cfg,
+                cli.optional.as_deref(),
+                cli.silent,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
             // Minimum Windows build gate (installer.toml).
             #[cfg(windows)]
             {
@@ -100,7 +138,8 @@ fn run_cli(cli: &Cli) -> ExitCode {
                     && !cli.dry_run
                     && !crimsoninstall::win::is_elevated()
                 {
-                    let params = crimsoninstall::cli::options_to_param_string(&opts);
+                    let params = crimsoninstall::cli::options_to_param_string(&opts)
+                        + &post_install_args(&lang, &chosen);
                     if crimsoninstall::win::relaunch_elevated(&params) {
                         return ExitCode::SUCCESS;
                     }
@@ -172,12 +211,29 @@ fn run_cli(cli: &Cli) -> ExitCode {
                         }
                         return ExitCode::SUCCESS;
                     }
+                    let step_failures = crimsoninstall::install::run_post_install(
+                        &cfg,
+                        &report.install_dir,
+                        &lang,
+                        &chosen,
+                        &crimsoninstall::install::process_env,
+                        &|p: &std::path::Path| p.is_file(),
+                        &mut crimsoninstall::install::spawn_program,
+                        &mut log,
+                    );
+                    if !cli.json && !cli.silent {
+                        for f in &step_failures {
+                            println!("warning: {f}");
+                        }
+                    }
                     if cli.json {
                         println!(
-                            "{{\"ok\":true,\"install_dir\":\"{}\",\"files\":{},\"dry_run\":{}}}",
+                            "{{\"ok\":true,\"install_dir\":\"{}\",\"files\":{},\"dry_run\":{},\"language\":\"{}\",\"post_install_failures\":{}}}",
                             report.install_dir.to_string_lossy().replace('\\', "\\\\"),
                             report.files_written.len(),
-                            report.dry_run
+                            report.dry_run,
+                            lang,
+                            step_failures.len()
                         );
                     } else if !cli.silent {
                         if cli.repair {
@@ -471,6 +527,7 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 mod gui {
     use super::*;
+    use crimsoninstall::i18n;
     use crimsoninstall::win;
     use crimsoninstall::Scope;
     use std::ffi::c_void;
@@ -499,6 +556,8 @@ mod gui {
     const SURFACE: u32 = 0x002E2A2A; // #2A2A2E, plain-button fill
     const WM_APP_PROGRESS: u32 = WM_APP + 10;
     const WM_APP_DONE: u32 = WM_APP + 11;
+    /// Files are in; post-install steps are running.
+    const WM_APP_STAGE: u32 = WM_APP + 12;
 
     const SS_CENTER: u32 = 0x0001;
     const ID_CONTINUE: i32 = 100;
@@ -537,6 +596,11 @@ mod gui {
     const ID_WARN_TEXT: i32 = 500;
     const ID_WARN_OVERWRITE: i32 = 501;
     const ID_WARN_ABORT: i32 = 502;
+    // v0.9.0: language picker + optional post-install checkboxes.
+    const ID_LANG: i32 = 103;
+    const ID_LANG_MENU: i32 = 600;
+    const ID_POST_BASE: i32 = 220;
+    const ID_POST_LAST: i32 = 224;
 
     struct State {
         view1: Vec<HWND>,
@@ -571,6 +635,93 @@ mod gui {
         opt_tray: bool,
         opt_minimized: bool,
         opt_associate: bool,
+        /// Installer language (a code from i18n::LANGUAGES).
+        lang: String,
+        /// Which post_install steps run (required ones are always true).
+        opt_post: Vec<bool>,
+        /// Where each post_install step's target was found, if anywhere.
+        post_found: Vec<Option<PathBuf>>,
+        /// (post_install index, control id) for the steps with a checkbox.
+        post_ids: Vec<(usize, i32)>,
+    }
+
+    fn tr(st: &State, key: &str) -> &'static str {
+        i18n::t(&st.lang, key)
+    }
+
+    /// Set every translatable control text for `st.lang`.
+    unsafe fn apply_texts(hwnd: HWND, st: &State) {
+        let cfg = config::active().cfg.clone();
+        let l = st.lang.as_str();
+        let set = |id: i32, text: &str| set_text(GetDlgItem(hwnd, id), text);
+        let custom_title = cfg.text("window_title", l);
+        if custom_title.is_empty() {
+            set_text(hwnd, &i18n::f(l, "title", &[&cfg.program_name]));
+        } else {
+            set_text(hwnd, &custom_title);
+        }
+        set(ID_TAGLINE, &cfg.text("tagline", l));
+        set(ID_VERSION, &i18n::f(l, "version", &[&cfg.version]));
+        set(ID_CONTINUE, tr(st, "continue"));
+        set(ID_READ_HERE, tr(st, "readLicense"));
+        set(ID_LANG, &i18n::f(l, "language", &[i18n::native_name(l)]));
+        set(ID_LIC_HEADING, tr(st, "licenseHeading"));
+        set(ID_LIC_BACK, tr(st, "back"));
+        set(ID_HEADING2, tr(st, "optionsHeading"));
+        set(ID_RADIO_USER, tr(st, "scopeUser"));
+        set(ID_RADIO_SYSTEM, tr(st, "scopeSystem"));
+        set(ID_BROWSE, tr(st, "browse"));
+        set(ID_CHK_DESKTOP, tr(st, "desktop"));
+        set(ID_CHK_STARTMENU, tr(st, "startMenu"));
+        set(ID_CHK_AUTOSTART, tr(st, "autostart"));
+        set(ID_CHK_TRAY, tr(st, "tray"));
+        set(ID_CHK_MINIMIZED, tr(st, "minimized"));
+        if !cfg.file_associations.is_empty() {
+            let exts: Vec<&str> = cfg
+                .file_associations
+                .iter()
+                .map(|a| a.extension.as_str())
+                .collect();
+            set(ID_ASSOC, &i18n::f(l, "associate", &[&exts.join(", ")]));
+        }
+        if !cfg.context_verbs.is_empty() {
+            let items: Vec<String> = cfg
+                .context_verbs
+                .iter()
+                .map(|v| format!("{} ({})", v.label.replace('&', ""), v.extension))
+                .collect();
+            set(ID_VERBS, &i18n::f(l, "verbs", &[&items.join(", ")]));
+        }
+        set(ID_BACK, tr(st, "back"));
+        set(ID_INSTALL, tr(st, "install"));
+        set(ID_CANCEL, tr(st, "cancel"));
+        set(ID_LAUNCH, tr(st, "launch"));
+        set(ID_OPEN_FOLDER, tr(st, "openFolder"));
+        set(ID_VIEW_LOG, tr(st, "viewLog"));
+        set(ID_COPY_LOG, tr(st, "copyLog"));
+        set(ID_DONE, tr(st, "close"));
+        set(ID_WARN_OVERWRITE, tr(st, "overwrite"));
+        set(ID_WARN_ABORT, tr(st, "abort"));
+        for &(i, id) in &st.post_ids {
+            let step = &cfg.post_install[i];
+            let text = if st.post_found.get(i).map(Option::is_some).unwrap_or(false) {
+                let found = step.text("found_label", l);
+                if found.is_empty() {
+                    i18n::f(l, "found", &[&step.text("label", l)])
+                } else {
+                    found
+                }
+            } else {
+                step.text("label", l)
+            };
+            set(id, &text);
+        }
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+
+    /// The post_install index behind a checkbox control id.
+    fn post_index(st: &State, id: i32) -> Option<usize> {
+        st.post_ids.iter().find(|(_, c)| *c == id).map(|(i, _)| *i)
     }
 
     fn w(s: &str) -> Vec<u16> {
@@ -831,6 +982,20 @@ mod gui {
             opt_tray: cfg.default_tray,
             opt_minimized: cfg.default_minimized,
             opt_associate: cfg.default_associate,
+            lang: super::initial_lang(&cfg, None),
+            opt_post: crimsoninstall::install::post_install_selection(&cfg, None, false)
+                .unwrap_or_default(),
+            post_found: cfg
+                .post_install
+                .iter()
+                .map(|p| {
+                    p.detect(
+                        &crimsoninstall::install::process_env,
+                        &|f: &std::path::Path| f.is_file(),
+                    )
+                })
+                .collect(),
+            post_ids: Vec::new(),
         });
 
         // ---- View 1: Welcome & License
@@ -934,6 +1099,24 @@ mod gui {
         set_font(read_license, body_font);
         for h in [header, title, tagline, version, cont, read_license] {
             st.view1.push(h);
+        }
+        // Language picker (v0.9.0): shown when the config offers more
+        // than one language; a popup menu lists them by native name.
+        if cfg.languages.len() > 1 {
+            let lang_btn = make_control(
+                hwnd,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32,
+                150,
+                350,
+                240,
+                34,
+                ID_LANG,
+                hinst,
+            );
+            set_font(lang_btn, body_font);
+            st.view1.push(lang_btn);
         }
         if cfg.built_by.is_empty() {
             ShowWindow(header, SW_HIDE);
@@ -1108,6 +1291,53 @@ mod gui {
             ID_CHK_MINIMIZED,
             hinst,
         );
+        // Optional post-install steps (v0.9.0) take the checkbox rows the
+        // hidden autostart/tray/minimized options leave free; the visible
+        // rows are packed top-down. Five rows fit above the association
+        // line; a step that does not fit runs per its `default`.
+        let mut rows: Vec<HWND> = vec![chk_desktop, chk_menu];
+        if cfg.show_autostart {
+            rows.push(chk_auto);
+        }
+        if cfg.show_tray {
+            rows.push(chk_tray);
+        }
+        if cfg.show_minimized {
+            rows.push(chk_min);
+        }
+        for (i, p) in cfg.post_install.iter().enumerate() {
+            let id = ID_POST_BASE + st.post_ids.len() as i32;
+            if !p.is_optional() || rows.len() >= 5 || id > ID_POST_LAST {
+                continue;
+            }
+            let h = make_control(
+                hwnd,
+                "BUTTON",
+                "",
+                BS_OWNERDRAW as u32,
+                40,
+                0,
+                460,
+                28,
+                id,
+                hinst,
+            );
+            set_font(h, body_font);
+            st.view2.push(h);
+            st.post_ids.push((i, id));
+            rows.push(h);
+        }
+        for (k, h) in rows.iter().enumerate() {
+            SetWindowPos(
+                *h,
+                std::ptr::null_mut(),
+                40,
+                166 + 30 * k as i32,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
         // File associations are config-declared, but the user gets one
         // master switch: the same slot the old static "Will associate:"
         // line occupied (same ID, same position, no layout shift).
@@ -1380,6 +1610,7 @@ mod gui {
         show(&st.view3, false);
         show(&st.view_l, false);
         show(&st.view_w, false);
+        apply_texts(hwnd, &st);
         st
     }
 
@@ -1428,15 +1659,17 @@ mod gui {
     }
 
     /// Show only the result buttons relevant to `mode`:
-    /// 1 = success, 0 = failure, 2 = cancelled.
+    /// 1 = success, 0 = failure, 2 = cancelled, 3 = installed but a
+    /// post-install step failed.
     unsafe fn show_result(hwnd: HWND, mode: usize) {
         let vis = |id: i32, v: bool| {
             ShowWindow(GetDlgItem(hwnd, id), if v { SW_SHOW } else { SW_HIDE });
         };
+        let installed = mode == 1 || mode == 3;
         vis(ID_CANCEL, false);
-        vis(ID_LAUNCH, mode == 1);
-        vis(ID_OPEN_FOLDER, mode == 1);
-        vis(ID_COPY_LOG, mode != 1);
+        vis(ID_LAUNCH, installed);
+        vis(ID_OPEN_FOLDER, installed);
+        vis(ID_COPY_LOG, !installed);
         vis(ID_VIEW_LOG, true);
         vis(ID_DONE, true);
     }
@@ -1464,8 +1697,10 @@ mod gui {
         ShowWindow(GetDlgItem(hwnd, ID_COPY_LOG), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_VIEW_LOG), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_DONE), SW_HIDE);
-        set_text(GetDlgItem(hwnd, ID_STATUS), "Installing...");
+        set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "installing"));
         set_text(GetDlgItem(hwnd, ID_DETAIL), "");
+        let lang = st.lang.clone();
+        let chosen = st.opt_post.clone();
         let cancel = st.cancel.clone();
         let slot = st.progress_slot.clone();
         let log_path = st.log_path.clone();
@@ -1504,9 +1739,25 @@ mod gui {
                 &mut log,
             );
             match result {
-                Ok(_) => {
+                Ok(report) => {
                     PostMessageW(target, WM_APP_PROGRESS, 100, 0);
-                    PostMessageW(target, WM_APP_DONE, 1, 0);
+                    let failures = if cfg2.post_install.is_empty() {
+                        Vec::new()
+                    } else {
+                        PostMessageW(target, WM_APP_STAGE, 0, 0);
+                        crimsoninstall::install::run_post_install(
+                            &cfg2,
+                            &report.install_dir,
+                            &lang,
+                            &chosen,
+                            &crimsoninstall::install::process_env,
+                            &|p: &std::path::Path| p.is_file(),
+                            &mut crimsoninstall::install::spawn_program,
+                            &mut log,
+                        )
+                    };
+                    let mode = if failures.is_empty() { 1 } else { 3 };
+                    PostMessageW(target, WM_APP_DONE, mode, 0);
                 }
                 Err(e) => {
                     log.line(&format!("install failed: {e}"));
@@ -1604,8 +1855,15 @@ mod gui {
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                         );
                     }
-                    ID_CHK_DESKTOP | ID_CHK_STARTMENU | ID_CHK_AUTOSTART | ID_CHK_TRAY
-                    | ID_CHK_MINIMIZED | ID_ASSOC | ID_RADIO_USER | ID_RADIO_SYSTEM => {
+                    ID_CHK_DESKTOP
+                    | ID_CHK_STARTMENU
+                    | ID_CHK_AUTOSTART
+                    | ID_CHK_TRAY
+                    | ID_CHK_MINIMIZED
+                    | ID_ASSOC
+                    | ID_RADIO_USER
+                    | ID_RADIO_SYSTEM
+                    | ID_POST_BASE..=ID_POST_LAST => {
                         // Owner-drawn check/radio: themed controls would
                         // paint the caption in system colours on a light
                         // box; here the caption is white on charcoal and
@@ -1615,7 +1873,24 @@ mod gui {
                         // plain owner-draw push buttons and keep no
                         // check state of their own (see State).
                         FillRect(dis.hDC, &dis.rcItem, st.bg_brush);
+                        // A post-install step whose target was found is a
+                        // plain line of text (its caption says so).
+                        if let Some(i) = post_index(st, id) {
+                            if st.post_found.get(i).map(Option::is_some).unwrap_or(false) {
+                                DrawTextW(
+                                    dis.hDC,
+                                    buf.as_ptr(),
+                                    len,
+                                    &mut rc,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                                );
+                                return 1;
+                            }
+                        }
                         let checked = match id {
+                            ID_POST_BASE..=ID_POST_LAST => post_index(st, id)
+                                .and_then(|i| st.opt_post.get(i).copied())
+                                .unwrap_or(false),
                             ID_RADIO_USER => !st.opt_system_scope,
                             ID_RADIO_SYSTEM => st.opt_system_scope,
                             ID_CHK_DESKTOP => st.opt_desktop,
@@ -1751,6 +2026,55 @@ mod gui {
                         InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
                         0
                     }
+                    ID_POST_BASE..=ID_POST_LAST => {
+                        if let Some(i) = post_index(st, id) {
+                            let found = st.post_found.get(i).map(Option::is_some).unwrap_or(false);
+                            if !found {
+                                if let Some(v) = st.opt_post.get_mut(i) {
+                                    *v = !*v;
+                                }
+                                InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
+                            }
+                        }
+                        0
+                    }
+                    ID_LANG => {
+                        let cfg = config::active().cfg.clone();
+                        let menu = CreatePopupMenu();
+                        for (i, code) in cfg.languages.iter().enumerate() {
+                            let flags = if *code == st.lang {
+                                MF_STRING | MF_CHECKED
+                            } else {
+                                MF_STRING
+                            };
+                            let name = w(i18n::native_name(code));
+                            AppendMenuW(
+                                menu,
+                                flags,
+                                (ID_LANG_MENU + i as i32) as usize,
+                                name.as_ptr(),
+                            );
+                        }
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetWindowRect(GetDlgItem(hwnd, ID_LANG), &mut rc);
+                        let cmd = TrackPopupMenu(
+                            menu,
+                            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                            rc.left,
+                            rc.bottom,
+                            0,
+                            hwnd,
+                            std::ptr::null(),
+                        );
+                        DestroyMenu(menu);
+                        if cmd >= ID_LANG_MENU {
+                            if let Some(code) = cfg.languages.get((cmd - ID_LANG_MENU) as usize) {
+                                st.lang = code.clone();
+                                apply_texts(hwnd, st);
+                            }
+                        }
+                        0
+                    }
                     ID_BROWSE => {
                         let mut bi: BROWSEINFOW = std::mem::zeroed();
                         bi.hwndOwner = hwnd;
@@ -1790,19 +2114,21 @@ mod gui {
                             if build > 0 && build < cfg.min_windows_build {
                                 show(&st.view2, false);
                                 show(&st.view3, true);
+                                let failure = cfg.text("failure_message", &st.lang);
                                 set_text(
                                     GetDlgItem(hwnd, ID_STATUS),
-                                    if cfg.failure_message.is_empty() {
-                                        "Installation failed."
+                                    if failure.is_empty() {
+                                        tr(st, "failed")
                                     } else {
-                                        &cfg.failure_message
+                                        &failure
                                     },
                                 );
                                 set_text(
                                     GetDlgItem(hwnd, ID_DETAIL),
-                                    &format!(
-                                        "This program needs Windows build {} or newer (this machine: {}).",
-                                        cfg.min_windows_build, build
+                                    &i18n::f(
+                                        &st.lang,
+                                        "needsBuild",
+                                        &[&cfg.min_windows_build.to_string(), &build.to_string()],
                                     ),
                                 );
                                 show_result(hwnd, 0);
@@ -1811,12 +2137,13 @@ mod gui {
                         }
                         // Elevation: system scope relaunches elevated and exits.
                         if opts.scope.needs_elevation() && !win::is_elevated() {
-                            let params = cli::options_to_param_string(&opts);
+                            let params = cli::options_to_param_string(&opts)
+                                + &super::post_install_args(&st.lang, &st.opt_post);
                             if win::relaunch_elevated(&params) {
                                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                             } else {
-                                let text = w("Administrator permission was not granted, so the system-wide install cannot continue.");
-                                let cap = w("Setup");
+                                let text = w(tr(st, "noAdmin"));
+                                let cap = w(tr(st, "setup"));
                                 MessageBoxW(
                                     hwnd,
                                     text.as_ptr(),
@@ -1835,10 +2162,10 @@ mod gui {
                             st.install_dir = dir.clone();
                             set_text(
                                 GetDlgItem(hwnd, ID_WARN_TEXT),
-                                &format!(
-                                    "The folder\r\n{}\r\nalready exists and was not created by this installer.\r\n\r\nOverwrite its contents with {}? Files from a previous install of ours are replaced; unrelated files may be overwritten if names collide.",
-                                    dir.display(),
-                                    cfg.program_name
+                                &i18n::f(
+                                    &st.lang,
+                                    "warnText",
+                                    &[&dir.display().to_string(), &cfg.program_name],
                                 ),
                             );
                             show(&st.view2, false);
@@ -1873,7 +2200,7 @@ mod gui {
                     }
                     ID_CANCEL => {
                         st.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                        set_text(GetDlgItem(hwnd, ID_DETAIL), "Cancelling...");
+                        set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "cancelling"));
                         0
                     }
                     ID_OPEN_FOLDER => {
@@ -1889,7 +2216,7 @@ mod gui {
                     ID_COPY_LOG => {
                         let p = st.log_path.to_string_lossy().to_string();
                         if win::set_clipboard_text(&p) {
-                            set_text(GetDlgItem(hwnd, ID_DETAIL), "Log path copied.");
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "logCopied"));
                         }
                         0
                     }
@@ -1915,48 +2242,71 @@ mod gui {
                     let st = &*ptr;
                     if let Ok(slot) = st.progress_slot.lock() {
                         if let Some(info) = &*slot {
-                            set_text(GetDlgItem(hwnd, ID_DETAIL), &info.describe());
+                            let text = i18n::f(
+                                &st.lang,
+                                "extracting",
+                                &[
+                                    &info.current_file,
+                                    &info.files_done.to_string(),
+                                    &info.files_total.to_string(),
+                                    &info.percent().to_string(),
+                                ],
+                            );
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), &text);
                         }
                     }
+                }
+                0
+            }
+            WM_APP_STAGE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    // Files are in place: cancelling no longer applies.
+                    ShowWindow(GetDlgItem(hwnd, ID_CANCEL), SW_HIDE);
+                    set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "finishing"));
+                    set_text(GetDlgItem(hwnd, ID_DETAIL), "");
                 }
                 0
             }
             WM_APP_DONE => {
                 let cfg = config::active().cfg.clone();
                 let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
+                let l = st.lang.as_str();
+                let success = cfg.text("success_message", l);
+                let failure = cfg.text("failure_message", l);
                 match wparam {
-                    1 => {
-                        let msg = if cfg.success_message.is_empty() {
-                            "Installation complete.".to_string()
+                    1 | 3 => {
+                        let msg = if success.is_empty() {
+                            tr(st, "complete").to_string()
                         } else {
-                            cfg.success_message.clone()
+                            success
                         };
                         set_text(GetDlgItem(hwnd, ID_STATUS), &msg);
-                        set_text(
-                            GetDlgItem(hwnd, ID_DETAIL),
-                            &format!("Installed to {}", st.install_dir.display()),
-                        );
+                        let detail = if wparam == 3 {
+                            tr(st, "stepsFailed").to_string()
+                        } else {
+                            i18n::f(l, "installedTo", &[&st.install_dir.display().to_string()])
+                        };
+                        set_text(GetDlgItem(hwnd, ID_DETAIL), &detail);
                     }
                     2 => {
-                        set_text(GetDlgItem(hwnd, ID_STATUS), "Installation cancelled.");
-                        let msg = if cfg.failure_message.is_empty() {
-                            "Files written by this run were removed.".to_string()
+                        set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "cancelled"));
+                        let msg = if failure.is_empty() {
+                            tr(st, "removed").to_string()
                         } else {
-                            cfg.failure_message.clone()
+                            failure
                         };
                         set_text(GetDlgItem(hwnd, ID_DETAIL), &msg);
                     }
                     _ => {
-                        let msg = if cfg.failure_message.is_empty() {
-                            "Installation failed.".to_string()
+                        let msg = if failure.is_empty() {
+                            tr(st, "failed").to_string()
                         } else {
-                            cfg.failure_message.clone()
+                            failure
                         };
                         set_text(GetDlgItem(hwnd, ID_STATUS), &msg);
-                        set_text(
-                            GetDlgItem(hwnd, ID_DETAIL),
-                            "See the session log for details.",
-                        );
+                        set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "seeLog"));
                     }
                 }
                 show_result(hwnd, wparam);

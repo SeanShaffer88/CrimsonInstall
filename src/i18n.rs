@@ -1,0 +1,455 @@
+//! Built-in translations of the installer window's own text (v0.9.0).
+//!
+//! Program-specific text (tagline, messages, post-install labels) comes
+//! from installer.toml `key.<lang>` overrides; everything the installer
+//! itself says lives here. English is the fallback for every key.
+
+/// Supported languages: (code, native name), in table column order.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("pt-BR", "Português (Brasil)"),
+    ("ru", "Русский"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("zh-Hans", "简体中文"),
+];
+
+pub fn codes() -> Vec<&'static str> {
+    LANGUAGES.iter().map(|(c, _)| *c).collect()
+}
+
+/// Map a language tag to a supported code: exact codes case-insensitively,
+/// then by primary subtag (`de-AT` -> `de`, `pt` -> `pt-BR`, `zh-CN` ->
+/// `zh-Hans`). `None` when the language is not supported.
+pub fn normalize(tag: &str) -> Option<&'static str> {
+    let t = tag.trim().replace('_', "-");
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((c, _)) = LANGUAGES.iter().find(|(c, _)| c.eq_ignore_ascii_case(&t)) {
+        return Some(c);
+    }
+    let primary = t.split('-').next().unwrap_or("").to_ascii_lowercase();
+    match primary.as_str() {
+        "pt" => Some("pt-BR"),
+        "zh" => Some("zh-Hans"),
+        p => LANGUAGES.iter().find(|(c, _)| *c == p).map(|(c, _)| *c),
+    }
+}
+
+/// Windows primary language id (low 10 bits of a LANGID) to a code.
+pub fn from_langid(langid: u16) -> Option<&'static str> {
+    Some(match langid & 0x3ff {
+        0x09 => "en",
+        0x0a => "es",
+        0x0c => "fr",
+        0x07 => "de",
+        0x10 => "it",
+        0x16 => "pt-BR",
+        0x19 => "ru",
+        0x11 => "ja",
+        0x12 => "ko",
+        0x04 => "zh-Hans",
+        _ => return None,
+    })
+}
+
+/// The language to start in: the system language when the installer
+/// offers it, else the first offered language, else English.
+pub fn pick_initial(offered: &[String], system: Option<&str>) -> String {
+    if let Some(sys) = system {
+        if offered.iter().any(|l| l == sys) {
+            return sys.to_string();
+        }
+    }
+    offered.first().cloned().unwrap_or_else(|| "en".to_string())
+}
+
+pub fn native_name(code: &str) -> &'static str {
+    LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, n)| *n)
+        .unwrap_or("English")
+}
+
+fn column(code: &str) -> usize {
+    LANGUAGES.iter().position(|(c, _)| *c == code).unwrap_or(0)
+}
+
+/// The text for `key` in `lang` (English when missing; the key itself
+/// when unknown, so a typo is visible rather than blank).
+pub fn t(lang: &str, key: &str) -> &'static str {
+    match TABLE.iter().find(|(k, _)| *k == key) {
+        Some((_, row)) => {
+            let s = row[column(lang)];
+            if s.is_empty() {
+                row[0]
+            } else {
+                s
+            }
+        }
+        None => "?",
+    }
+}
+
+/// `t` with `{0}`, `{1}`, ... replaced by `args`.
+pub fn f(lang: &str, key: &str, args: &[&str]) -> String {
+    let mut s = t(lang, key).to_string();
+    for (i, a) in args.iter().enumerate() {
+        s = s.replace(&format!("{{{i}}}"), a);
+    }
+    s
+}
+
+/// Every key, for tests.
+pub fn keys() -> Vec<&'static str> {
+    TABLE.iter().map(|(k, _)| *k).collect()
+}
+
+/// The row for `key` (tests check placeholders per language).
+pub fn row(key: &str) -> Option<&'static [&'static str; 10]> {
+    TABLE.iter().find(|(k, _)| *k == key).map(|(_, r)| r)
+}
+
+// Columns: en, es, fr, de, it, pt-BR, ru, ja, ko, zh-Hans.
+type Row = (&'static str, [&'static str; 10]);
+#[rustfmt::skip]
+const TABLE: &[Row] = &[
+    ("title", [
+        "{0} Setup",
+        "Instalación de {0}",
+        "Installation de {0}",
+        "{0} Setup",
+        "Installazione di {0}",
+        "Instalação do {0}",
+        "Установка {0}",
+        "{0} セットアップ",
+        "{0} 설치",
+        "{0} 安装程序",
+    ]),
+    ("setup", [
+        "Setup", "Instalación", "Installation", "Setup", "Installazione",
+        "Instalação", "Установка", "セットアップ", "설치", "安装程序",
+    ]),
+    ("continue", [
+        "Continue", "Continuar", "Continuer", "Weiter", "Continua",
+        "Continuar", "Далее", "続行", "계속", "继续",
+    ]),
+    ("readLicense", [
+        "Read License", "Leer la licencia", "Lire la licence", "Lizenz lesen",
+        "Leggi la licenza", "Ler a licença", "Лицензия", "ライセンスを読む",
+        "라이선스 보기", "阅读许可协议",
+    ]),
+    ("version", [
+        "Version {0}", "Versión {0}", "Version {0}", "Version {0}", "Versione {0}",
+        "Versão {0}", "Версия {0}", "バージョン {0}", "버전 {0}", "版本 {0}",
+    ]),
+    ("language", [
+        "Language: {0}  ▾", "Idioma: {0}  ▾", "Langue : {0}  ▾", "Sprache: {0}  ▾",
+        "Lingua: {0}  ▾", "Idioma: {0}  ▾", "Язык: {0}  ▾", "言語: {0}  ▾",
+        "언어: {0}  ▾", "语言：{0}  ▾",
+    ]),
+    ("licenseHeading", [
+        "License Agreement", "Acuerdo de licencia", "Contrat de licence",
+        "Lizenzvereinbarung", "Contratto di licenza", "Contrato de licença",
+        "Лицензионное соглашение", "使用許諾契約", "사용권 계약", "许可协议",
+    ]),
+    ("back", [
+        "Back", "Atrás", "Retour", "Zurück", "Indietro",
+        "Voltar", "Назад", "戻る", "뒤로", "上一步",
+    ]),
+    ("optionsHeading", [
+        "Installation Options", "Opciones de instalación", "Options d'installation",
+        "Installationsoptionen", "Opzioni di installazione", "Opções de instalação",
+        "Параметры установки", "インストール オプション", "설치 옵션", "安装选项",
+    ]),
+    ("scopeUser", [
+        "Install for me only  (%LocalAppData%)",
+        "Instalar solo para mí  (%LocalAppData%)",
+        "Installer pour moi seulement  (%LocalAppData%)",
+        "Nur für mich installieren  (%LocalAppData%)",
+        "Installa solo per me  (%LocalAppData%)",
+        "Instalar só para mim  (%LocalAppData%)",
+        "Только для меня  (%LocalAppData%)",
+        "自分だけにインストール  (%LocalAppData%)",
+        "나만 사용하도록 설치  (%LocalAppData%)",
+        "仅为我安装  (%LocalAppData%)",
+    ]),
+    ("scopeSystem", [
+        "Install for all users  (Program Files, needs admin)",
+        "Instalar para todos  (Program Files, requiere admin.)",
+        "Installer pour tous  (Program Files, admin requis)",
+        "Für alle Benutzer  (Program Files, Adminrechte)",
+        "Installa per tutti  (Program Files, serve admin)",
+        "Instalar para todos  (Program Files, requer admin)",
+        "Для всех  (Program Files, нужны права админа)",
+        "すべてのユーザー  (Program Files、管理者権限が必要)",
+        "모든 사용자  (Program Files, 관리자 권한 필요)",
+        "为所有用户安装  (Program Files，需要管理员权限)",
+    ]),
+    ("browse", [
+        "Browse...", "Examinar...", "Parcourir...", "Durchsuchen...", "Sfoglia...",
+        "Procurar...", "Обзор...", "参照...", "찾아보기...", "浏览...",
+    ]),
+    ("desktop", [
+        "Create Desktop shortcut",
+        "Crear acceso directo en el escritorio",
+        "Créer un raccourci sur le Bureau",
+        "Desktopverknüpfung erstellen",
+        "Crea collegamento sul desktop",
+        "Criar atalho na área de trabalho",
+        "Ярлык на рабочем столе",
+        "デスクトップにショートカットを作成",
+        "바탕 화면 바로 가기 만들기",
+        "创建桌面快捷方式",
+    ]),
+    ("startMenu", [
+        "Create Start Menu shortcut",
+        "Crear acceso directo en el menú Inicio",
+        "Créer un raccourci dans le menu Démarrer",
+        "Startmenüverknüpfung erstellen",
+        "Crea collegamento nel menu Start",
+        "Criar atalho no menu Iniciar",
+        "Ярлык в меню «Пуск»",
+        "スタート メニューにショートカットを作成",
+        "시작 메뉴 바로 가기 만들기",
+        "创建“开始”菜单快捷方式",
+    ]),
+    ("autostart", [
+        "Auto-start at Windows login",
+        "Iniciar al entrar en Windows",
+        "Lancer à l'ouverture de session",
+        "Bei der Windows-Anmeldung starten",
+        "Avvia all'accesso a Windows",
+        "Iniciar com o Windows",
+        "Запускать при входе в Windows",
+        "Windows へのサインイン時に起動",
+        "Windows 로그인 시 자동 시작",
+        "登录 Windows 时自动启动",
+    ]),
+    ("tray", [
+        "Run in system tray",
+        "Ejecutar en la bandeja del sistema",
+        "Exécuter dans la zone de notification",
+        "Im Infobereich ausführen",
+        "Esegui nell'area di notifica",
+        "Executar na bandeja do sistema",
+        "Работать в области уведомлений",
+        "通知領域で実行",
+        "알림 영역에서 실행",
+        "在系统托盘中运行",
+    ]),
+    ("minimized", [
+        "Start minimized to system tray",
+        "Iniciar minimizado en la bandeja",
+        "Démarrer réduit dans la zone de notification",
+        "Minimiert im Infobereich starten",
+        "Avvia ridotto nell'area di notifica",
+        "Iniciar minimizado na bandeja",
+        "Запускать свёрнутым в трей",
+        "通知領域に最小化して起動",
+        "알림 영역에 최소화하여 시작",
+        "启动时最小化到托盘",
+    ]),
+    ("associate", [
+        "Associate file types ({0})",
+        "Asociar tipos de archivo ({0})",
+        "Associer les types de fichiers ({0})",
+        "Dateitypen verknüpfen ({0})",
+        "Associa tipi di file ({0})",
+        "Associar tipos de arquivo ({0})",
+        "Связать типы файлов ({0})",
+        "ファイルの種類を関連付ける ({0})",
+        "파일 형식 연결 ({0})",
+        "关联文件类型 ({0})",
+    ]),
+    ("verbs", [
+        "Right-click: {0}", "Clic derecho: {0}", "Clic droit : {0}",
+        "Rechtsklick: {0}", "Clic destro: {0}", "Clique direito: {0}",
+        "Правый клик: {0}", "右クリック: {0}", "마우스 오른쪽 버튼: {0}", "右键菜单：{0}",
+    ]),
+    ("install", [
+        "Install", "Instalar", "Installer", "Installieren", "Installa",
+        "Instalar", "Установить", "インストール", "설치", "安装",
+    ]),
+    ("found", [
+        "{0}  ✓ already installed",
+        "{0}  ✓ ya instalado",
+        "{0}  ✓ déjà installé",
+        "{0}  ✓ bereits installiert",
+        "{0}  ✓ già installato",
+        "{0}  ✓ já instalado",
+        "{0}  ✓ уже установлено",
+        "{0}  ✓ インストール済み",
+        "{0}  ✓ 이미 설치됨",
+        "{0}  ✓ 已安装",
+    ]),
+    ("installing", [
+        "Installing...", "Instalando...", "Installation...", "Installation läuft...",
+        "Installazione...", "Instalando...", "Установка...", "インストールしています...",
+        "설치하는 중...", "正在安装...",
+    ]),
+    ("extracting", [
+        "Extracting {0} - {1} of {2} files ({3}%)",
+        "Extrayendo {0} - {1} de {2} archivos ({3}%)",
+        "Extraction de {0} - {1} sur {2} fichiers ({3} %)",
+        "Entpacke {0} - {1} von {2} Dateien ({3} %)",
+        "Estrazione di {0} - {1} di {2} file ({3}%)",
+        "Extraindo {0} - {1} de {2} arquivos ({3}%)",
+        "Распаковка {0} — {1} из {2} файлов ({3}%)",
+        "{0} を展開中 - {2} 個中 {1} 個 ({3}%)",
+        "{0} 압축 해제 중 - {2}개 중 {1}개 ({3}%)",
+        "正在解压 {0} - 第 {1}/{2} 个文件 ({3}%)",
+    ]),
+    ("finishing", [
+        "Finishing setup...", "Terminando la instalación...", "Finalisation...",
+        "Einrichtung wird abgeschlossen...", "Completamento...", "Concluindo...",
+        "Завершение установки...", "セットアップを完了しています...",
+        "설치를 마무리하는 중...", "正在完成安装...",
+    ]),
+    ("cancel", [
+        "Cancel", "Cancelar", "Annuler", "Abbrechen", "Annulla",
+        "Cancelar", "Отмена", "キャンセル", "취소", "取消",
+    ]),
+    ("cancelling", [
+        "Cancelling...", "Cancelando...", "Annulation...", "Wird abgebrochen...",
+        "Annullamento...", "Cancelando...", "Отмена...", "キャンセルしています...",
+        "취소하는 중...", "正在取消...",
+    ]),
+    ("launch", [
+        "Launch now", "Abrir ahora", "Lancer", "Jetzt starten", "Avvia ora",
+        "Abrir agora", "Запустить", "今すぐ起動", "지금 실행", "立即启动",
+    ]),
+    ("openFolder", [
+        "Open install folder", "Abrir carpeta", "Ouvrir le dossier", "Ordner öffnen",
+        "Apri cartella", "Abrir pasta", "Открыть папку", "フォルダーを開く",
+        "폴더 열기", "打开安装文件夹",
+    ]),
+    ("viewLog", [
+        "View log", "Ver registro", "Voir le journal", "Protokoll", "Vedi log",
+        "Ver log", "Журнал", "ログを表示", "로그 보기", "查看日志",
+    ]),
+    ("copyLog", [
+        "Copy log path", "Copiar ruta del registro", "Copier le chemin",
+        "Protokollpfad kopieren", "Copia percorso log", "Copiar caminho do log",
+        "Копировать путь", "ログのパスをコピー", "로그 경로 복사", "复制日志路径",
+    ]),
+    ("logCopied", [
+        "Log path copied.", "Ruta del registro copiada.", "Chemin du journal copié.",
+        "Protokollpfad kopiert.", "Percorso del log copiato.", "Caminho do log copiado.",
+        "Путь к журналу скопирован.", "ログのパスをコピーしました。",
+        "로그 경로를 복사했습니다.", "已复制日志路径。",
+    ]),
+    ("close", [
+        "Close", "Cerrar", "Fermer", "Schließen", "Chiudi",
+        "Fechar", "Закрыть", "閉じる", "닫기", "关闭",
+    ]),
+    ("complete", [
+        "Installation complete.", "Instalación completada.", "Installation terminée.",
+        "Installation abgeschlossen.", "Installazione completata.",
+        "Instalação concluída.", "Установка завершена.", "インストールが完了しました。",
+        "설치가 완료되었습니다.", "安装完成。",
+    ]),
+    ("installedTo", [
+        "Installed to {0}", "Instalado en {0}", "Installé dans {0}", "Installiert in {0}",
+        "Installato in {0}", "Instalado em {0}", "Установлено в {0}",
+        "{0} にインストールしました", "{0}에 설치됨", "已安装到 {0}",
+    ]),
+    ("stepsFailed", [
+        "Installed, but a setup step did not finish. See the log.",
+        "Instalado, pero un paso no terminó. Consulte el registro.",
+        "Installé, mais une étape n'a pas abouti. Voir le journal.",
+        "Installiert, aber ein Schritt wurde nicht abgeschlossen. Siehe Protokoll.",
+        "Installato, ma un passaggio non è terminato. Vedi il log.",
+        "Instalado, mas uma etapa não terminou. Veja o log.",
+        "Установлено, но один шаг не завершился. См. журнал.",
+        "インストールしましたが、一部の手順が完了しませんでした。ログを確認してください。",
+        "설치했지만 일부 단계가 완료되지 않았습니다. 로그를 확인하세요.",
+        "已安装，但有一个步骤未完成。请查看日志。",
+    ]),
+    ("cancelled", [
+        "Installation cancelled.", "Instalación cancelada.", "Installation annulée.",
+        "Installation abgebrochen.", "Installazione annullata.", "Instalação cancelada.",
+        "Установка отменена.", "インストールをキャンセルしました。",
+        "설치가 취소되었습니다.", "安装已取消。",
+    ]),
+    ("removed", [
+        "Files written by this run were removed.",
+        "Se eliminaron los archivos escritos en este intento.",
+        "Les fichiers écrits ont été supprimés.",
+        "Die geschriebenen Dateien wurden entfernt.",
+        "I file scritti sono stati rimossi.",
+        "Os arquivos gravados foram removidos.",
+        "Записанные файлы удалены.",
+        "書き込まれたファイルは削除されました。",
+        "기록된 파일을 삭제했습니다.",
+        "已删除本次写入的文件。",
+    ]),
+    ("failed", [
+        "Installation failed.", "La instalación falló.", "L'installation a échoué.",
+        "Installation fehlgeschlagen.", "Installazione non riuscita.",
+        "A instalação falhou.", "Ошибка установки.", "インストールに失敗しました。",
+        "설치하지 못했습니다.", "安装失败。",
+    ]),
+    ("seeLog", [
+        "See the session log for details.",
+        "Consulte el registro para más detalles.",
+        "Consultez le journal pour plus de détails.",
+        "Details stehen im Protokoll.",
+        "Vedi il log per i dettagli.",
+        "Veja o log para detalhes.",
+        "Подробности — в журнале.",
+        "詳細はログを確認してください。",
+        "자세한 내용은 로그를 확인하세요.",
+        "详情请查看日志。",
+    ]),
+    ("overwrite", [
+        "Overwrite", "Sobrescribir", "Écraser", "Überschreiben", "Sovrascrivi",
+        "Substituir", "Перезаписать", "上書き", "덮어쓰기", "覆盖",
+    ]),
+    ("abort", [
+        "Abort", "Cancelar", "Abandonner", "Abbrechen", "Interrompi",
+        "Cancelar", "Прервать", "中止", "중단", "中止",
+    ]),
+    ("warnText", [
+        "The folder\r\n{0}\r\nalready exists and was not created by this installer.\r\n\r\nOverwrite its contents with {1}? Files from a previous install of ours are replaced; unrelated files may be overwritten if names collide.",
+        "La carpeta\r\n{0}\r\nya existe y no la creó este instalador.\r\n\r\n¿Sobrescribir su contenido con {1}? Los archivos de una instalación anterior se reemplazan; otros archivos pueden sobrescribirse si coinciden los nombres.",
+        "Le dossier\r\n{0}\r\nexiste déjà et n'a pas été créé par ce programme d'installation.\r\n\r\nÉcraser son contenu avec {1} ? Les fichiers d'une installation précédente sont remplacés ; d'autres fichiers peuvent être écrasés si les noms coïncident.",
+        "Der Ordner\r\n{0}\r\nexistiert bereits und wurde nicht von diesem Installer angelegt.\r\n\r\nInhalt mit {1} überschreiben? Dateien einer früheren Installation werden ersetzt; andere Dateien mit gleichem Namen können überschrieben werden.",
+        "La cartella\r\n{0}\r\nesiste già e non è stata creata da questo programma di installazione.\r\n\r\nSovrascriverne il contenuto con {1}? I file di un'installazione precedente vengono sostituiti; altri file possono essere sovrascritti se i nomi coincidono.",
+        "A pasta\r\n{0}\r\njá existe e não foi criada por este instalador.\r\n\r\nSubstituir o conteúdo por {1}? Arquivos de uma instalação anterior são substituídos; outros arquivos podem ser sobrescritos se os nomes coincidirem.",
+        "Папка\r\n{0}\r\nуже существует и создана не этим установщиком.\r\n\r\nПерезаписать её содержимое файлами {1}? Файлы прошлой установки будут заменены; другие файлы с теми же именами могут быть перезаписаны.",
+        "フォルダー\r\n{0}\r\nは既に存在し、このインストーラーが作成したものではありません。\r\n\r\n{1} で内容を上書きしますか? 以前のインストールのファイルは置き換えられ、同じ名前の他のファイルも上書きされる場合があります。",
+        "폴더\r\n{0}\r\n이(가) 이미 있으며 이 설치 프로그램이 만든 것이 아닙니다.\r\n\r\n{1}(으)로 내용을 덮어쓸까요? 이전 설치 파일은 교체되며, 이름이 같은 다른 파일도 덮어쓸 수 있습니다.",
+        "文件夹\r\n{0}\r\n已存在，且不是由此安装程序创建的。\r\n\r\n要用 {1} 覆盖其内容吗？之前安装的文件会被替换；同名的其他文件也可能被覆盖。",
+    ]),
+    ("needsBuild", [
+        "This program needs Windows build {0} or newer (this machine: {1}).",
+        "Este programa requiere Windows build {0} o posterior (este equipo: {1}).",
+        "Ce programme nécessite Windows build {0} ou plus récent (cet ordinateur : {1}).",
+        "Dieses Programm benötigt Windows-Build {0} oder neuer (dieser PC: {1}).",
+        "Questo programma richiede Windows build {0} o successiva (questo PC: {1}).",
+        "Este programa requer o Windows build {0} ou mais recente (este PC: {1}).",
+        "Требуется Windows сборки {0} или новее (на этом ПК: {1}).",
+        "このプログラムには Windows ビルド {0} 以降が必要です (この PC: {1})。",
+        "이 프로그램은 Windows 빌드 {0} 이상이 필요합니다(이 PC: {1}).",
+        "此程序需要 Windows 版本 {0} 或更高（本机：{1}）。",
+    ]),
+    ("noAdmin", [
+        "Administrator permission was not granted, so the system-wide install cannot continue.",
+        "No se concedió permiso de administrador; la instalación para todos no puede continuar.",
+        "L'autorisation administrateur n'a pas été accordée ; l'installation pour tous ne peut pas continuer.",
+        "Es wurden keine Administratorrechte erteilt, daher kann die Installation für alle nicht fortgesetzt werden.",
+        "Autorizzazione di amministratore non concessa: l'installazione per tutti non può continuare.",
+        "A permissão de administrador não foi concedida; a instalação para todos não pode continuar.",
+        "Права администратора не предоставлены, установка для всех невозможна.",
+        "管理者権限が許可されなかったため、すべてのユーザー向けのインストールを続行できません。",
+        "관리자 권한이 허용되지 않아 모든 사용자용 설치를 계속할 수 없습니다.",
+        "未获得管理员权限，无法继续为所有用户安装。",
+    ]),
+];

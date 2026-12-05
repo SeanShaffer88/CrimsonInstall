@@ -571,6 +571,13 @@ pub fn windows_build() -> u32 {
     }
 }
 
+/// The Windows display language as an installer language code, when
+/// the installer has a translation for it.
+pub fn system_language() -> Option<&'static str> {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    crate::i18n::from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
 /// Free bytes on the volume that holds `path` (or its nearest ancestor).
 pub fn free_space(path: &Path) -> Option<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;

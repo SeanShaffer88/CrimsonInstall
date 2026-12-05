@@ -118,5 +118,8 @@ pub fn installer_config() -> InstallerConfig {
             .collect(),
         file_associations,
         context_verbs,
+        // v0.9.0 keys (languages, `key.<lang>`, [[post_install]]) are
+        // pack-mode only; template builds keep the defaults.
+        ..InstallerConfig::default()
     }
 }

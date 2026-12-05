@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod cli;
 pub mod config;
 pub mod deflate;
+pub mod i18n;
 pub mod install;
 pub mod paf;
 pub mod peres;
@@ -340,9 +341,143 @@ pub struct InstallerConfig {
     pub file_associations: Vec<FileAssociation>,
     // v0.5.0 addition.
     pub context_verbs: Vec<ContextVerb>,
+    // v0.9.0 additions.
+    /// Languages the installer window offers (`languages = "en,es,..."`,
+    /// codes from [`i18n::LANGUAGES`]). Empty or one entry = no picker.
+    pub languages: Vec<String>,
+    /// Per-language overrides of text keys, from `key.<lang> = "..."`
+    /// lines (e.g. `tagline.de`). Keyed by (key, language code).
+    pub localized: BTreeMap<(String, String), String>,
+    /// Commands run after a successful install (`[[post_install]]`).
+    pub post_install: Vec<PostInstall>,
+}
+
+/// One `[[post_install]]` step: a program from the payload run after the
+/// files are in place. A step with a `label` is optional (a checkbox in
+/// the window); one without always runs. When a `detect_*` key finds the
+/// thing the step would provide, the step is skipped and the window says
+/// so instead of offering it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PostInstall {
+    /// Payload-relative program to run (no `..`, not absolute).
+    pub run: String,
+    /// Raw command-line arguments; `{lang}` and `{install_dir}` expand.
+    pub args: String,
+    /// Checkbox text; empty = a required step with no checkbox.
+    pub label: String,
+    /// Text shown instead of the checkbox when detection finds it.
+    pub found_label: String,
+    /// `;`-separated paths (`%VAR%` expanded); any existing one = found.
+    pub detect_paths: String,
+    /// A file name looked up on PATH (e.g. `ffmpeg.exe`); found = skip.
+    pub detect_on_path: String,
+    /// Initial checkbox state.
+    pub default: bool,
+    /// Wait for the program to exit before the install finishes.
+    pub wait: bool,
+    /// Per-language `label.<lang>` / `found_label.<lang>` overrides.
+    pub localized: BTreeMap<(String, String), String>,
+}
+
+impl PostInstall {
+    pub fn is_optional(&self) -> bool {
+        !self.label.is_empty()
+    }
+    /// `label` (or `found_label`) in `lang`, falling back to the base text.
+    pub fn text(&self, key: &str, lang: &str) -> String {
+        if let Some(v) = self.localized.get(&(key.to_string(), lang.to_string())) {
+            return v.clone();
+        }
+        match key {
+            "found_label" => self.found_label.clone(),
+            _ => self.label.clone(),
+        }
+    }
+    /// The arguments with `{lang}` and `{install_dir}` filled in.
+    pub fn expanded_args(&self, lang: &str, install_dir: &Path) -> String {
+        self.args
+            .replace("{lang}", lang)
+            .replace("{install_dir}", &install_dir.to_string_lossy())
+    }
+    /// Where the thing this step provides already is, if anywhere.
+    /// `env` and `exists` are injected so this is host-testable.
+    pub fn detect(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        for raw in self.detect_paths.split(';') {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(expand_env_vars(raw, env));
+            if exists(&p) {
+                return Some(p);
+            }
+        }
+        let name = self.detect_on_path.trim();
+        if !name.is_empty() {
+            for dir in env("PATH").unwrap_or_default().split(';') {
+                let dir = dir.trim().trim_matches('"');
+                if dir.is_empty() {
+                    continue;
+                }
+                let p = Path::new(&expand_env_vars(dir, env)).join(name);
+                if exists(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Expand `%NAME%` references; unknown names are left as written.
+pub fn expand_env_vars(s: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match env(name) {
+                    Some(v) => out.push_str(&v),
+                    None => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl InstallerConfig {
+    /// A text key (`tagline`, `success_message`, `failure_message`,
+    /// `window_title`) in `lang`, from a `key.<lang>` override or the base.
+    pub fn text(&self, key: &str, lang: &str) -> String {
+        if let Some(v) = self.localized.get(&(key.to_string(), lang.to_string())) {
+            return v.clone();
+        }
+        match key {
+            "tagline" => self.tagline.clone(),
+            "success_message" => self.success_message.clone(),
+            "failure_message" => self.failure_message.clone(),
+            "window_title" => self.window_title.clone(),
+            _ => String::new(),
+        }
+    }
     pub fn dir_name(&self) -> &str {
         if self.install_dir_name.is_empty() {
             &self.program_name
@@ -389,6 +524,9 @@ impl Default for InstallerConfig {
             extra_shortcuts: Vec::new(),
             file_associations: Vec::new(),
             context_verbs: Vec::new(),
+            languages: Vec::new(),
+            localized: BTreeMap::new(),
+            post_install: Vec::new(),
         }
     }
 }
@@ -439,6 +577,8 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     let mut extras: Vec<BTreeMap<String, String>> = Vec::new();
     let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut verbs: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut posts: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut in_post = false;
     let mut in_extra = false;
     let mut in_assoc = false;
     let mut in_verb = false;
@@ -447,8 +587,17 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line == "[[post_install]]" {
+            posts.push(BTreeMap::new());
+            in_post = true;
+            in_extra = false;
+            in_assoc = false;
+            in_verb = false;
+            continue;
+        }
         if line == "[[extra_shortcut]]" {
             extras.push(BTreeMap::new());
+            in_post = false;
             in_extra = true;
             in_assoc = false;
             in_verb = false;
@@ -456,6 +605,7 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         }
         if line == "[[file_association]]" {
             assocs.push(BTreeMap::new());
+            in_post = false;
             in_assoc = true;
             in_extra = false;
             in_verb = false;
@@ -463,12 +613,14 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         }
         if line == "[[context_verb]]" {
             verbs.push(BTreeMap::new());
+            in_post = false;
             in_verb = true;
             in_extra = false;
             in_assoc = false;
             continue;
         }
         if line.starts_with('[') {
+            in_post = false;
             in_extra = false;
             in_assoc = false;
             in_verb = false;
@@ -487,7 +639,11 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         } else {
             strip_value(raw.split('#').next().unwrap_or(""))
         };
-        if in_extra {
+        if in_post {
+            if let Some(m) = posts.last_mut() {
+                m.insert(key, value);
+            }
+        } else if in_extra {
             if let Some(m) = extras.last_mut() {
                 m.insert(key, value);
             }
@@ -719,6 +875,73 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         }
         cfg.context_verbs.push(verb);
     }
+    if let Some(v) = get("languages") {
+        for code in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let Some(norm) = i18n::normalize(code) else {
+                return Err(ConfigError(format!(
+                    "unsupported language {code:?} (supported: {})",
+                    i18n::codes().join(", ")
+                )));
+            };
+            if !cfg.languages.iter().any(|l| l == norm) {
+                cfg.languages.push(norm.to_string());
+            }
+        }
+    }
+    for (k, v) in &map {
+        if let Some((base, lang)) = localized_key(
+            k,
+            &[
+                "tagline",
+                "success_message",
+                "failure_message",
+                "window_title",
+            ],
+        )? {
+            cfg.localized.insert((base, lang), v.clone());
+        }
+    }
+    for m in &posts {
+        let run = m.get("run").cloned().unwrap_or_default();
+        if run.trim().is_empty() {
+            return Err(ConfigError(
+                "[[post_install]] entry is missing run".to_string(),
+            ));
+        }
+        let rel = run.replace('\\', "/");
+        if rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|c| c == "..") {
+            return Err(ConfigError(format!(
+                "post_install run must be a path inside the payload: {run}"
+            )));
+        }
+        let pbool = |k: &str, d: bool| -> Result<bool, ConfigError> {
+            match m.get(k) {
+                None => Ok(d),
+                Some(v) if v == "true" => Ok(true),
+                Some(v) if v == "false" => Ok(false),
+                Some(v) => Err(ConfigError(format!(
+                    "bad boolean for post_install.{k}: {v}"
+                ))),
+            }
+        };
+        let mut step = PostInstall {
+            run,
+            args: m.get("args").cloned().unwrap_or_default(),
+            label: m.get("label").cloned().unwrap_or_default(),
+            found_label: m.get("found_label").cloned().unwrap_or_default(),
+            detect_paths: m.get("detect_paths").cloned().unwrap_or_default(),
+            detect_on_path: m.get("detect_on_path").cloned().unwrap_or_default(),
+            default: pbool("default", true)?,
+            wait: pbool("wait", true)?,
+            localized: BTreeMap::new(),
+        };
+        for (k, v) in m {
+            if let Some(key) = localized_key(k, &["label", "found_label"])? {
+                step.localized.insert(key, v.clone());
+            }
+        }
+        cfg.post_install.push(step);
+    }
     if cfg.program_name.is_empty() {
         return Err(ConfigError("program_name must not be empty".to_string()));
     }
@@ -726,6 +949,21 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         return Err(ConfigError("exe_name must not be empty".to_string()));
     }
     Ok(cfg)
+}
+
+/// `base.<lang>` for one of `bases` -> `(base, normalized lang)`; other
+/// keys -> `None`. An unknown language on a known base is an error.
+fn localized_key(k: &str, bases: &[&str]) -> Result<Option<(String, String)>, ConfigError> {
+    let Some((base, lang)) = k.split_once('.') else {
+        return Ok(None);
+    };
+    if !bases.contains(&base) {
+        return Ok(None);
+    }
+    match i18n::normalize(lang) {
+        Some(l) => Ok(Some((base.to_string(), l.to_string()))),
+        None => Err(ConfigError(format!("unsupported language in key {k}"))),
+    }
 }
 
 // ---------------------------------------------------------------- scope

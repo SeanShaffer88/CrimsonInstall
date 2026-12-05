@@ -689,3 +689,149 @@ pub mod platform {
     ) {
     }
 }
+
+// ------------------------------------------------------ post-install
+
+/// Which `[[post_install]]` steps run, from a `--optional` value:
+/// `all`, `none`, or comma-separated 0-based step indices. With no value
+/// the steps' `default` keys decide, except in a silent install, where
+/// optional steps run only when named. Required steps (no `label`) are
+/// always selected.
+pub fn post_install_selection(
+    cfg: &InstallerConfig,
+    spec: Option<&str>,
+    silent: bool,
+) -> Result<Vec<bool>, String> {
+    let n = cfg.post_install.len();
+    let mut chosen: Vec<bool> = match spec.map(str::trim) {
+        None => cfg
+            .post_install
+            .iter()
+            .map(|p| p.default && !silent)
+            .collect(),
+        Some("all") => vec![true; n],
+        Some("none") | Some("") => vec![false; n],
+        Some(list) => {
+            let mut v = vec![false; n];
+            for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let i: usize = part
+                    .parse()
+                    .map_err(|_| format!("--optional: not a step number: {part}"))?;
+                if i >= n {
+                    return Err(format!(
+                        "--optional: step {i} does not exist ({n} post_install steps)"
+                    ));
+                }
+                v[i] = true;
+            }
+            v
+        }
+    };
+    for (i, p) in cfg.post_install.iter().enumerate() {
+        if !p.is_optional() {
+            chosen[i] = true;
+        }
+    }
+    Ok(chosen)
+}
+
+/// `--optional` value that reproduces `chosen` (for the elevated relaunch).
+pub fn post_install_spec(chosen: &[bool]) -> String {
+    let picked: Vec<String> = chosen
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c)
+        .map(|(i, _)| i.to_string())
+        .collect();
+    if picked.is_empty() {
+        "none".to_string()
+    } else {
+        picked.join(",")
+    }
+}
+
+/// Run the selected `[[post_install]]` steps after a successful install.
+/// A step whose `detect_*` finds its target is skipped. Failures never
+/// undo the install: they are logged and returned as messages. `runner`
+/// starts a program (`exe`, raw args, wait) and returns its exit code
+/// (0 when not waiting); tests pass a fake.
+#[allow(clippy::too_many_arguments)]
+pub fn run_post_install(
+    cfg: &InstallerConfig,
+    dir: &Path,
+    lang: &str,
+    chosen: &[bool],
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&Path) -> bool,
+    runner: &mut dyn FnMut(&Path, &str, bool) -> io::Result<i32>,
+    log: &mut InstallLog,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (i, step) in cfg.post_install.iter().enumerate() {
+        if let Some(found) = step.detect(env, exists) {
+            log.line(&format!(
+                "post_install {i} ({}) skipped: found {}",
+                step.run,
+                found.display()
+            ));
+            continue;
+        }
+        if !chosen.get(i).copied().unwrap_or(false) {
+            log.line(&format!("post_install {i} ({}) not selected", step.run));
+            continue;
+        }
+        let exe = step
+            .run
+            .split(['/', '\\'])
+            .filter(|c| !c.is_empty())
+            .fold(dir.to_path_buf(), |p, c| p.join(c));
+        let args = step.expanded_args(lang, dir);
+        log.line(&format!("post_install {i}: {} {}", exe.display(), args));
+        match runner(&exe, &args, step.wait) {
+            Ok(0) => log.line(&format!("post_install {i} finished")),
+            Ok(code) => {
+                let m = format!("post_install {i} ({}) exited with code {code}", step.run);
+                log.line(&m);
+                failures.push(m);
+            }
+            Err(e) => {
+                let m = format!("post_install {i} ({}) could not start: {e}", step.run);
+                log.line(&m);
+                failures.push(m);
+            }
+        }
+    }
+    failures
+}
+
+/// The real runner for [`run_post_install`]: starts `exe` with the raw
+/// argument string, in the install folder.
+pub fn spawn_program(exe: &Path, args: &str, wait: bool) -> io::Result<i32> {
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if !args.trim().is_empty() {
+            cmd.raw_arg(args);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(args.split_whitespace());
+    }
+    if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    if wait {
+        let status = cmd.status()?;
+        Ok(status.code().unwrap_or(1))
+    } else {
+        cmd.spawn()?;
+        Ok(0)
+    }
+}
+
+/// Environment lookup for [`run_post_install`] / detection.
+pub fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}

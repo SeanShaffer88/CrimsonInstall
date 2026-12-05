@@ -236,6 +236,62 @@ pack — do not ship it.
   For a `--no-stamp` pack, strip restores the pristine stub
   byte-for-byte (proven by test: pack → strip is an identity there).
 
+Languages — since v0.9.0. The installer window ships its own text in
+English, Spanish, French, German, Italian, Portuguese (Brazil), Russian,
+Japanese, Korean and Simplified Chinese:
+
+```toml
+languages = "en,es,fr,de,it,pt-BR,ru,ja,ko,zh-Hans"  # offered in the window
+tagline.de = "Dateien ablegen, Aktion wählen"        # per-language override
+success_message.ja = "準備ができました。"
+```
+
+With two or more `languages`, the welcome view shows a language button
+(native names in a menu); the window starts in the Windows display
+language when it is offered, else the first one listed. `tagline`,
+`success_message`, `failure_message` and `window_title` accept
+`.<lang>` overrides; an unsupported code is a config error. CLI:
+`--lang <code>`. Uninstall prompts stay English.
+
+Post-install steps — repeated sections, since v0.9.0. A step runs a
+program from the payload after a successful install (never on
+`--dry-run` or `--extract`):
+
+```toml
+[[post_install]]
+run = "MyApp.exe"                 # required; payload-relative, no ".."
+args = "language {lang}"          # raw arguments; {lang} = the installer
+                                  # language, {install_dir} = the folder
+wait = true                       # optional, default true
+
+[[post_install]]
+run = "MyApp.exe"
+args = "ffmpeg install --gui --language {lang}"
+label = "Download and install FFmpeg"         # makes the step OPTIONAL:
+label.de = "FFmpeg herunterladen und installieren"  # a checkbox
+found_label = "FFmpeg is already installed"   # shown when detected
+detect_paths = "%LOCALAPPDATA%\\Tools\\ffmpeg.exe;C:\\ffmpeg\\bin\\ffmpeg.exe"
+detect_on_path = "ffmpeg.exe"     # also look in every PATH folder
+default = true                    # initial checkbox state
+```
+
+A step without `label` always runs. One with a `label` is a checkbox on
+the Options view (it takes a row left free by hidden autostart / tray /
+minimized options; a step that does not fit runs per `default`). When
+`detect_paths` (`;`-separated, `%VAR%` expanded; write `\\` for a
+backslash) or `detect_on_path` finds a file, the step is skipped and the
+window shows `found_label` instead of the checkbox. A step that fails to
+start or exits non-zero does not undo the install: it is logged, and the
+Done view says a step did not finish. CrimsonInstall itself still has no
+network code: a step that downloads something is the payload program's
+own work.
+
+CLI: `--optional all|none|<i,j>` picks the optional steps (0-based over
+all `[[post_install]]` sections). Without it, a `--silent` install runs
+only the required steps; an interactive one follows `default`. The GUI's
+elevated relaunch passes `--lang` and `--optional` along. `--json`
+results gain `language` and `post_install_failures`.
+
 ## Known limitations (state these, don't hide them)
 
 - A packed exe's identity is the **stamped** one (v0.6.0): project

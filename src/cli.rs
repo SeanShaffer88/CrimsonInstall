@@ -41,6 +41,11 @@ pub struct Cli {
     /// Which option flags were explicitly present (so config defaults
     /// can seed the rest): scope/desktop/start-menu/associate/autostart/tray/min.
     pub touched: std::collections::BTreeSet<&'static str>,
+    /// --lang <code>: installer language, passed to post-install steps
+    /// as `{lang}` (default: the Windows language when offered).
+    pub lang: Option<String>,
+    /// --optional all|none|<i,j>: which optional post-install steps run.
+    pub optional: Option<String>,
 }
 
 impl Default for Cli {
@@ -59,6 +64,8 @@ impl Default for Cli {
             extract_to: None,
             log_to_install_dir: false,
             touched: std::collections::BTreeSet::new(),
+            lang: None,
+            optional: None,
         }
     }
 }
@@ -84,6 +91,8 @@ Options:\n\
   --autostart             Start the program at Windows login\n\
   --tray                  Record 'run in system tray' in install.json\n\
   --minimized             Record 'start minimized to tray' in install.json\n\
+  --lang <code>           Installer language: en es fr de it pt-BR ru ja ko zh-Hans (post-install {lang})\n\
+  --optional all|none|<i,j>   Optional post-install steps to run (silent default: none)\n\
   --launch                Launch the program after install\n\
   --log-to-install-dir    Also write the session log into the install folder\n\
   --force                 Install over an existing folder that is not ours\n\
@@ -176,6 +185,18 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.options.scope =
                     Scope::parse(v).ok_or_else(|| format!("bad --scope value: {v}"))?;
                 cli.touched.insert("scope");
+            }
+            "--lang" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lang needs a value")?;
+                let code = crate::i18n::normalize(v)
+                    .ok_or_else(|| format!("unsupported language: {v}"))?;
+                cli.lang = Some(code.to_string());
+            }
+            "--optional" => {
+                i += 1;
+                let v = args.get(i).ok_or("--optional needs a value")?;
+                cli.optional = Some(v.clone());
             }
             "--dir" => {
                 i += 1;

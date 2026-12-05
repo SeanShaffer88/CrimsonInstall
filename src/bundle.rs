@@ -179,6 +179,20 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
         toml_string(&cfg.failure_message),
         toml_string(cfg.compression.as_str()),
     );
+    if !cfg.languages.is_empty() {
+        s.push_str(&format!(
+            "languages = {}
+",
+            toml_string(&cfg.languages.join(","))
+        ));
+    }
+    for ((key, lang), v) in &cfg.localized {
+        s.push_str(&format!(
+            "{key}.{lang} = {}
+",
+            toml_string(v)
+        ));
+    }
     for e in &cfg.extra_shortcuts {
         s.push_str(&format!(
             "[[extra_shortcut]]\nexe = {}\nname = {}\ndesktop = {}\nstart_menu = {}\n",
@@ -198,6 +212,35 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
             toml_string(&a.icon),
             toml_string(&a.command_args),
         ));
+    }
+    for p in &cfg.post_install {
+        s.push_str(&format!(
+            "[[post_install]]
+run = {}
+args = {}
+label = {}
+found_label = {}
+detect_paths = {}
+detect_on_path = {}
+default = {}
+wait = {}
+",
+            toml_string(&p.run),
+            toml_string(&p.args),
+            toml_string(&p.label),
+            toml_string(&p.found_label),
+            toml_string(&p.detect_paths),
+            toml_string(&p.detect_on_path),
+            p.default,
+            p.wait,
+        ));
+        for ((key, lang), v) in &p.localized {
+            s.push_str(&format!(
+                "{key}.{lang} = {}
+",
+                toml_string(v)
+            ));
+        }
     }
     for v in &cfg.context_verbs {
         s.push_str(&format!(
