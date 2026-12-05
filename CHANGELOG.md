@@ -5,15 +5,25 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-05
+
 - **Optional components.** A project can now split its files into named
   groups (`[[component]]` in installer.toml). The installer window shows
   each group as a checkbox, and `--components a,b` picks them from the
   command line. Only the selected groups' files get installed, and the
   choice is remembered in the install record.
 - **Tasks before and after install/uninstall.** `[[task]]` sections can
-  now run a program at four points: before installing, after installing,
-  before uninstalling, and after uninstalling. A before-install task
-  that fails stops the install before anything is written.
+  now run at four points: before installing, after installing, before
+  uninstalling, and after uninstalling. A before-install task that
+  fails stops the install before anything is written.
+- **Safe built-in task actions.** A task can also use a `verb` instead of
+  running a program: `mkdir`, `copy`, `delete`, `registry_set`,
+  `registry_delete`, or `shortcut`. File actions are locked inside the
+  install folder and registry actions only touch HKCU/HKLM — a task can
+  never reach outside them.
+- **ARM64 installer included.** Releases now ship a Windows ARM64 build
+  (`CrimsonInstall-v<ver>-arm64-Setup.exe`) for Copilot+ PCs, built with
+  the MSVC ARM64 toolchain in CI.
 - **Optional update check.** `crimsoninstall update --manifest <https-url>`
   (add `--check-only` to just look) downloads a small update manifest
   over HTTPS only, tells you whether a newer version exists (it will not

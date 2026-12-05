@@ -166,6 +166,56 @@ for steps 1–2.
    the bundle is not copied). Uninstall via Run 2's flow completes
    normally from that slim copy.
 
+## Run 7 — failed upgrade restores the old version (either account; v0.11.1+)
+
+1. Install project v1 (silent: `--install --silent --json`). Note the
+   installed file contents.
+2. Prepare a v2 payload whose files differ, and make the install fail
+   *after* extraction — easiest: cancel mid-extraction on a large
+   payload (Cancel is checked between 1 MiB chunks).
+   **Expected:** the install reports failure/cancel AND the old v1
+   files are back byte-identical (compare content; `--verify` passes
+   against the old `install.json`).
+3. CLI equivalent: install v1, then run v2 `--install --silent` and
+   cancel. **Expected:** non-zero exit, old files restored, old
+   `install.json` and `Uninstall.exe` intact.
+
+## Run 8 — components (either account; needs a project with `[[component]]`; v0.12.0+)
+
+1. Run the GUI installer. **Expected:** one checkbox per declared
+   component in the Options view, defaults matching `default = true`.
+2. Uncheck one, install. **Expected:** only core + checked components'
+   files exist; `install.json` has a `"components"` list; `--verify` passes.
+3. CLI: `--install --silent --components docs`. **Expected:** same file
+   set as the GUI run with only docs checked.
+4. Reinstall (upgrade) with a different selection. **Expected:** newly
+   selected component files appear; previously installed but now
+   deselected files are left in place (upgrade semantics); `--verify` passes.
+
+## Run 9 — task phases and verbs (either account; needs `[[task]]` sections; v0.12.0+)
+
+1. Project with a `pre_install` task that exits non-zero. **Expected:**
+   install aborts before any file is written; the install folder is
+   empty or gone; non-zero exit on CLI.
+2. Project with post_install `verb = "registry_set"` (HKCU). **Expected:**
+   the value exists after install; a `verb = "delete"` with
+   `path = "../escape"` is refused and logged (nothing outside the
+   install folder is touched).
+3. Uninstall. **Expected:** `pre_uninstall` / `post_uninstall` tasks run
+   (visible in the session log).
+
+## Run 10 — update channel (either account; v0.12.0+)
+
+1. Serve a manifest over HTTPS (self-signed is fine with
+   `CRIMSON_INSECURE_TLS=1` for the test): `{"version": "99.0",
+   "url": "https://<host>/Setup.exe", "sha256": "<sha256 of the file>"}`.
+2. `crimsoninstall update --manifest https://<host>/m.json --check-only`
+   **Expected:** reports an update is available (latest 99.0).
+3. Without `--check-only`: **Expected:** downloads to %TEMP%, verifies
+   SHA-256, prints the path, and does NOT execute it. Corrupt the sha256
+   in the manifest → **Expected:** checksum mismatch error, nothing kept.
+4. An `http://` manifest URL → **Expected:** refused before any network I/O.
+
 ## Results table (fill in per run)
 
 | Date | Windows build | Installer version | Run | Result | Notes |
@@ -176,6 +226,10 @@ for steps 1–2.
 | | | | 4 — cancel + collision | | |
 | | | | 5 — file associations | | |
 | | | | 6 — packed-exe stamped identity | | |
+| | | | 7 — failed upgrade restores old version | | |
+| | | | 8 — components | | |
+| | | | 9 — task phases + verbs | | |
+| | | | 10 — update channel | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.

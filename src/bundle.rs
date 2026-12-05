@@ -242,7 +242,7 @@ detect_paths = {}
 detect_on_path = {}
 default = {}
 wait = {}
-",
+verb = {}\n",
             p.phase.as_str(),
             toml_string(&p.run),
             toml_string(&p.args),
@@ -252,7 +252,11 @@ wait = {}
             toml_string(&p.detect_on_path),
             p.default,
             p.wait,
+            p.verb.clone().unwrap_or_default(),
         ));
+        for (pk, pv) in &p.params {
+            s.push_str(&format!("{pk} = {}\n", toml_string(pv)));
+        }
         for ((key, lang), v) in &p.localized {
             s.push_str(&format!(
                 "{key}.{lang} = {}

@@ -9,6 +9,40 @@ permissions:
   contents: write
 
 jobs:
+  build-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Install MSVC ARM64 build tools
+        run: |
+          winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements --override "--quiet --add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+      - name: MSVC ARM64 environment
+        uses: ilammy/msvc-dev-cmd@c1ed231f339aec74961130db0459823a08f1b215 # v1.9.0
+        with:
+          arch: arm64
+      - name: llvm-tools for windres
+        run: rustup component add llvm-tools
+      - name: Build (release, arm64 windows msvc)
+        run: cargo build --release --target aarch64-pc-windows-msvc
+      - name: Stage arm64 setup
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $name = "CrimsonInstall-v$ver-arm64-Setup.exe"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/aarch64-pc-windows-msvc/release/crimsoninstall.exe "dist/$name"
+          Push-Location dist
+          $h = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          "$h  $name" | Set-Content arm64-sha256.txt -Encoding ascii
+          Pop-Location
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arm64-dist
+          path: dist/*
+
   build-linux:
     runs-on: ubuntu-latest
     steps:
@@ -31,7 +65,7 @@ jobs:
           path: dist/*
 
   stage:
-    needs: build-linux
+    needs: [build-linux, build-arm64]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -43,11 +77,17 @@ jobs:
         with:
           name: linux-dist
           path: dist
+      - name: Fetch arm64 dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arm64-dist
+          path: dist
       - name: Stage dist (scripts/build-release.ps1)
         shell: pwsh
         run: |
           scripts/build-release.ps1
           Add-Content dist/SHA256SUMS.txt (Get-Content dist/linux-sha256.txt) -Encoding ascii
+          Add-Content dist/SHA256SUMS.txt (Get-Content dist/arm64-sha256.txt) -Encoding ascii
       - name: Extract release notes (this version's CHANGELOG section only)
         shell: pwsh
         run: |

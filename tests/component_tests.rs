@@ -267,3 +267,126 @@ fn fetch_update_with_fake_fetcher_downloads_and_verifies() {
     assert!(fetch_update("0.11.0", "http://x/m.json", &dir, &fetch).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------- task verbs
+
+#[test]
+fn task_verbs_parse_and_round_trip() {
+    let cfg = parse_config(
+        r#"
+program_name = "T"
+version = "1"
+exe_name = "t.exe"
+
+[[task]]
+phase = "post_install"
+verb = "registry_set"
+root = "HKCU"
+key = "Software\\T"
+name = "Setting"
+value = "1"
+
+[[task]]
+phase = "post_install"
+verb = "mkdir"
+path = "data/cache"
+"#,
+    )
+    .expect("parse");
+    assert_eq!(cfg.post_install[0].verb.as_deref(), Some("registry_set"));
+    assert_eq!(
+        cfg.post_install[0].params.get("key").map(|s| s.as_str()),
+        Some("Software\\T")
+    );
+    let toml = crimsoninstall::bundle::serialize_config(&cfg);
+    let back = parse_config(&toml).expect("reparse");
+    assert_eq!(back.post_install, cfg.post_install);
+    // unknown verb is kept at parse time and fails at run time
+    assert!(
+        !parse_config("program_name=\"T\"\nexe_name=\"t.exe\"\n[[task]]\nverb=\"rm_rf\"\n")
+            .is_err()
+    );
+}
+
+#[test]
+fn task_verbs_execute_sandboxed() {
+    use crimsoninstall::install::{run_tasks, InstallLog};
+    use crimsoninstall::{MemoryRegistry, RegistryStore, TaskPhase};
+    let root = std::env::temp_dir().join(format!(
+        "crimson-verbs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("tmp");
+    std::fs::write(root.join("a.txt"), b"A").expect("seed");
+    let cfg = parse_config(
+        r#"
+program_name = "T"
+version = "1"
+exe_name = "t.exe"
+
+[[task]]
+phase = "post_install"
+verb = "mkdir"
+path = "data"
+
+[[task]]
+phase = "post_install"
+verb = "copy"
+src = "a.txt"
+dest = "data/b.txt"
+
+[[task]]
+phase = "post_install"
+verb = "registry_set"
+root = "HKCU"
+key = "Software\\T"
+name = "K"
+value = "V"
+
+[[task]]
+phase = "post_install"
+verb = "delete"
+path = "a.txt"
+
+[[task]]
+phase = "post_install"
+verb = "delete"
+path = "../escape.txt"
+"#,
+    )
+    .expect("parse");
+    let mut store = MemoryRegistry::new();
+    let mut log = InstallLog::new(None);
+    let failures = run_tasks(
+        &cfg,
+        TaskPhase::PostInstall,
+        &root,
+        "en",
+        &vec![true; cfg.post_install.len()],
+        &|_| None,
+        &|p| p.exists(),
+        &mut |_, _, _| Ok(0),
+        &mut log,
+        Some(&mut store),
+    );
+    assert_eq!(
+        failures.len(),
+        1,
+        "only the escape attempt fails: {failures:?}"
+    );
+    assert!(root.join("data").is_dir());
+    assert_eq!(std::fs::read(root.join("data/b.txt")).unwrap(), b"A");
+    assert!(!root.join("a.txt").exists());
+    assert_eq!(
+        store.get_sz("HKCU", "Software\\T", "K"),
+        Some("V".to_string())
+    );
+    assert!(
+        !root.join("../escape.txt").exists() || !std::path::Path::new("../escape.txt").exists()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

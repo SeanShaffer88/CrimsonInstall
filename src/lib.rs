@@ -397,6 +397,34 @@ impl TaskPhase {
     }
 }
 
+/// Whitelisted task verbs. File verbs are confined to the install folder;
+/// registry verbs may only target HKCU or HKLM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskVerb {
+    Mkdir,
+    Copy,
+    Delete,
+    RegistrySet,
+    RegistryDelete,
+    Shortcut,
+    Run,
+}
+
+impl TaskVerb {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "mkdir" => Ok(Self::Mkdir),
+            "copy" => Ok(Self::Copy),
+            "delete" => Ok(Self::Delete),
+            "registry_set" => Ok(Self::RegistrySet),
+            "registry_delete" => Ok(Self::RegistryDelete),
+            "shortcut" => Ok(Self::Shortcut),
+            "run" => Ok(Self::Run),
+            other => Err(format!("unknown task verb: {other}")),
+        }
+    }
+}
+
 /// One `[[post_install]]` step: a program from the payload run after the
 /// files are in place. A step with a `label` is optional (a checkbox in
 /// the window); one without always runs. When a `detect_*` key finds the
@@ -423,6 +451,14 @@ pub struct PostInstall {
     /// When this task runs (`[[task]]` phase; post_install sections are
     /// always PostInstall).
     pub phase: TaskPhase,
+    /// Sandboxed verb (see docs/EXTENSIBILITY.md §3): when set, the task
+    /// performs this operation instead of running `run`. One of
+    /// `mkdir`, `copy`, `delete`, `registry_set`, `registry_delete`,
+    /// `shortcut`, `run`.
+    pub verb: Option<String>,
+    /// Verb parameters (verb-specific keys, e.g. `path`, `src`, `dest`,
+    /// `root`, `key`, `name`, `value`, `target`, `location`).
+    pub params: BTreeMap<String, String>,
     /// Per-language `label.<lang>` / `found_label.<lang>` overrides.
     pub localized: BTreeMap<(String, String), String>,
 }
@@ -1224,13 +1260,19 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     }
     for m in &posts {
         let run = m.get("run").cloned().unwrap_or_default();
-        if run.trim().is_empty() {
+        let verb = m.get("verb").cloned().filter(|v| !v.is_empty());
+        if run.trim().is_empty() && verb.is_none() {
             return Err(ConfigError(
-                "[[post_install]] entry is missing run".to_string(),
+                "[[post_install]]/[[task]] entry needs run or verb".to_string(),
             ));
         }
+        if run.trim().is_empty() {
+            // verb task: no program to run
+        }
         let rel = run.replace('\\', "/");
-        if rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|c| c == "..") {
+        if !rel.is_empty()
+            && (rel.starts_with('/') || rel.contains(':') || rel.split('/').any(|c| c == ".."))
+        {
             return Err(ConfigError(format!(
                 "post_install run must be a path inside the payload: {run}"
             )));
@@ -1254,13 +1296,32 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             detect_on_path: m.get("detect_on_path").cloned().unwrap_or_default(),
             default: pbool("default", true)?,
             wait: pbool("wait", true)?,
+            params: BTreeMap::new(),
             phase: TaskPhase::parse(m.get("phase").map(|x| x.as_str()).unwrap_or("post_install"))
                 .map_err(ConfigError)?,
+            verb,
             localized: BTreeMap::new(),
         };
         for (k, v) in m {
             if let Some(key) = localized_key(k, &["label", "found_label"])? {
                 step.localized.insert(key, v.clone());
+            }
+        }
+        const KNOWN: &[&str] = &[
+            "run",
+            "args",
+            "label",
+            "found_label",
+            "detect_paths",
+            "detect_on_path",
+            "default",
+            "wait",
+            "phase",
+            "verb",
+        ];
+        for (k, v) in m {
+            if !KNOWN.contains(&k.as_str()) && !k.contains('.') {
+                step.params.insert(k.clone(), v.clone());
             }
         }
         cfg.post_install.push(step);

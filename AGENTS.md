@@ -12,7 +12,7 @@ Tier: t1b (GUI/tray-class utility) — see `.project-tier`.
 - Config: `installer.toml` at repo root is the ONLY per-project file (plus `payload/` contents and `license.txt`); `build.rs` hand-parses it — no toml crate, no zip crate, ever, without SEAN's approval for a new dependency
 - Build: `cargo build --release --target x86_64-pc-windows-gnu`
 - Full gate: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings && cargo build --release --target x86_64-pc-windows-gnu`
-- Release shape: exactly one `*-x64-Setup.exe` + one `*-Portable.zip` + one `*-linux.tar.gz` (CLI-only) + `SHA256SUMS.txt`; no MSI (arm64 exe pending runner toolchain)
+- Release shape: exactly one `*-x64-Setup.exe` + one `*-arm64-Setup.exe` + one `*-Portable.zip` + one `*-linux.tar.gz` (CLI-only) + `SHA256SUMS.txt`; no MSI
 - Budgets: single exe, no runtime dependencies, no telemetry/cloud, no network code
 - Special rules: no `unwrap`/`expect` in production paths; scoped tooltips only; Per-Monitor DPI v2 manifest embedded via build.rs windres; merge/tag/release only at SEAN's explicit say-so
 - Known limitations live at: `QUALITY.md` · Parity mapping: `docs/PARITY.md`

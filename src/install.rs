@@ -133,13 +133,28 @@ pub struct InstallCtx<'a> {
 pub const ERR_CANCELLED: &str = "installation cancelled";
 
 fn guard_target(path: &Path, root: &Path) -> io::Result<PathBuf> {
+    // Reject anything that would escape the target directory. The
+    // component-wise starts_with check alone is NOT enough: `..` is not
+    // normalized by components(), so root.join("../x") still starts with
+    // root. Reject explicitly.
+    let rel = path.to_string_lossy();
+    if path.is_absolute()
+        || rel.contains(':')
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path escapes target: {}", path.display()),
+        ));
+    }
     let joined = root.join(path);
-    // Reject any payload entry that would escape the target directory.
-    let norm = joined.components().collect::<PathBuf>();
+    let norm: PathBuf = joined.components().collect();
     if !norm.starts_with(root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("payload path escapes target: {}", path.display()),
+            format!("path escapes target: {}", path.display()),
         ));
     }
     Ok(joined)
@@ -456,6 +471,7 @@ pub fn perform_install_full(
             &|p| p.exists(),
             &mut spawn_program,
             log,
+            None,
         );
         if !pre.is_empty() {
             let _ = fs::remove_dir(&dir);
@@ -736,6 +752,7 @@ pub fn perform_uninstall_store(
             &|p| p.exists(),
             &mut spawn_program,
             log,
+            None,
         );
         for f in &pre {
             log.line(f);
@@ -768,6 +785,7 @@ pub fn perform_uninstall_store(
             &|p| p.exists(),
             &mut spawn_program,
             log,
+            None,
         );
         for f in &post {
             log.line(f);
@@ -1018,7 +1036,110 @@ pub fn run_post_install(
         exists,
         runner,
         log,
+        None,
     )
+}
+
+/// Execute one whitelisted task verb. File verbs are confined to the
+/// install folder (guard_target); registry verbs only accept HKCU/HKLM.
+fn run_verb(
+    verb: &str,
+    params: &std::collections::BTreeMap<String, String>,
+    dir: &Path,
+    lang: &str,
+    store: &mut Option<&mut dyn RegistryStore>,
+    log: &mut InstallLog,
+) -> Result<(), String> {
+    use crate::TaskVerb;
+    let v = TaskVerb::parse(verb)?;
+    let p = |k: &str| -> Result<String, String> {
+        params
+            .get(k)
+            .cloned()
+            .map(|x| {
+                x.replace("{install_dir}", &dir.to_string_lossy())
+                    .replace("{lang}", lang)
+            })
+            .ok_or_else(|| format!("verb {verb}: missing param {k}"))
+    };
+    match v {
+        TaskVerb::Mkdir => {
+            let path = guard_target(Path::new(&p("path")?), dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        }
+        TaskVerb::Copy => {
+            let src = guard_target(Path::new(&p("src")?), dir).map_err(|e| e.to_string())?;
+            let dest = guard_target(Path::new(&p("dest")?), dir).map_err(|e| e.to_string())?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+        }
+        TaskVerb::Delete => {
+            let path = guard_target(Path::new(&p("path")?), dir).map_err(|e| e.to_string())?;
+            if path.exists() {
+                if path.is_dir() {
+                    fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+                } else {
+                    fs::remove_file(&path).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        TaskVerb::RegistrySet => {
+            let root = p("root")?;
+            if root != "HKCU" && root != "HKLM" {
+                return Err(format!("verb {verb}: root must be HKCU or HKLM"));
+            }
+            let s = store
+                .as_deref_mut()
+                .ok_or_else(|| format!("verb {verb}: no registry available"))?;
+            s.set_value(
+                Box::leak(root.into_boxed_str()),
+                &p("key")?,
+                &p("name")?,
+                &crate::RegValue::Sz(p("value")?),
+            );
+        }
+        TaskVerb::RegistryDelete => {
+            let root = p("root")?;
+            if root != "HKCU" && root != "HKLM" {
+                return Err(format!("verb {verb}: root must be HKCU or HKLM"));
+            }
+            let s = store
+                .as_deref_mut()
+                .ok_or_else(|| format!("verb {verb}: no registry available"))?;
+            s.delete_value(Box::leak(root.into_boxed_str()), &p("key")?, &p("name")?);
+        }
+        TaskVerb::Shortcut => {
+            let name = p("name")?;
+            let target = dir.join(p("target")?);
+            let loc = p("location")?;
+            #[cfg(windows)]
+            {
+                let base = match loc.as_str() {
+                    "desktop" => crate::win::known_folder_path(crate::win::FOLDERID_DESKTOP),
+                    "start_menu" => crate::win::known_folder_path(crate::win::FOLDERID_PROGRAMS),
+                    other => return Err(format!("verb {verb}: bad location {other}")),
+                };
+                if let Some(b) = base {
+                    let _ = crate::win::create_shortcut(
+                        &b.join(format!("{name}.lnk")),
+                        &target,
+                        dir,
+                        "",
+                    );
+                    log.line(&format!("verb shortcut: {name}.lnk ({loc})"));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (name, target, loc);
+                log.line("verb shortcut: skipped off Windows");
+            }
+        }
+        TaskVerb::Run => return Err("verb run: use the run key instead".to_string()),
+    }
+    Ok(())
 }
 
 /// Run the tasks of one phase. `chosen` indexes into `cfg.post_install`
@@ -1035,10 +1156,22 @@ pub fn run_tasks(
     exists: &dyn Fn(&Path) -> bool,
     runner: &mut dyn FnMut(&Path, &str, bool) -> io::Result<i32>,
     log: &mut InstallLog,
+    mut store: Option<&mut dyn RegistryStore>,
 ) -> Vec<String> {
     let mut failures = Vec::new();
     for (i, step) in cfg.post_install.iter().enumerate() {
         if step.phase != phase {
+            continue;
+        }
+        if let Some(verb) = &step.verb {
+            match run_verb(verb, &step.params, dir, lang, &mut store, log) {
+                Ok(()) => log.line(&format!("{} {i}: verb {verb} ok", phase.as_str())),
+                Err(e) => {
+                    let m = format!("{} {i}: verb {verb} failed: {e}", phase.as_str());
+                    log.line(&m);
+                    failures.push(m);
+                }
+            }
             continue;
         }
         if let Some(found) = step.detect(env, exists) {

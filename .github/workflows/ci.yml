@@ -30,9 +30,9 @@ jobs:
           python scripts/crosscheck-deflate.py "$CRIMSON_CROSSCHECK_DIR"
       - name: Clippy (windows-gnu)
         run: cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
-      - name: Clippy (windows-gnullvm arm64)
+      - name: Clippy (windows-msvc arm64)
         run: |
-          rustup target add aarch64-pc-windows-gnullvm
-          cargo clippy --target aarch64-pc-windows-gnullvm --all-targets -- -D warnings
+          rustup target add aarch64-pc-windows-msvc
+          cargo clippy --target aarch64-pc-windows-msvc --all-targets -- -D warnings
       - name: Build (release, windows-gnu)
         run: cargo build --release --target x86_64-pc-windows-gnu
