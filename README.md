@@ -218,7 +218,7 @@ installers, they might.
   cross-checked against Python zlib in the tests. The full reasoning
   is in `src/deflate.rs`. The archive format did not change; an
   entry that will not compress is still stored as-is.
-- **Colours:** charcoal `#1A1A1E` background, crimson `#AC1E36`
+- **Colours:** charcoal `#1A1A1E` background, red `#ff8172`
   accents. Per-Monitor DPI v2, set in the embedded manifest.
 
 ## Command line

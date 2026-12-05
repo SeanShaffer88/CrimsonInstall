@@ -70,7 +70,7 @@
 
 - Single-window installer, three views in one window (Welcome & License →
   Installation & Configuration → Progress/Completion), no wizard sidebar.
-- Charcoal `#1A1A1E` + crimson `#AC1E36` theme, DWM dark title bar,
+- Charcoal `#1A1A1E` + red `#ff8172` theme, DWM dark title bar,
   Per-Monitor DPI v2 manifest.
 - "Built by Sean Shaffer" header; program name/version/tagline populated
   from `installer.toml`.
