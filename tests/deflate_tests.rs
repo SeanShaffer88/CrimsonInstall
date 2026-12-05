@@ -190,3 +190,35 @@ fn inflate_output_cap() {
     assert!(inflate_limited(&packed, original.len() - 1).is_err());
     assert!(inflate_limited(&packed, 0).is_err());
 }
+
+// ------------------------------------------- CI cross-check vector emitter
+//
+// When CRIMSON_CROSSCHECK_DIR is set, writes <name>.orig / <name>.deflate
+// pairs (Rust-encoded raw DEFLATE) for scripts/crosscheck-deflate.py to
+// inflate with Python zlib. Without the variable this test is a no-op.
+
+#[test]
+fn emit_crosscheck_vectors() {
+    let Ok(dir) = std::env::var("CRIMSON_CROSSCHECK_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("crosscheck dir");
+    let skewed: Vec<u8> = (0..40_000)
+        .map(|i| if i % 97 == 0 { b'b' } else { b'a' })
+        .collect();
+    let big: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+    let vectors: Vec<(&str, Vec<u8>)> = vec![
+        ("text", text_fixture_original()),
+        ("skewed", skewed),
+        ("bytes", (0..=255u8).cycle().take(100_000).collect()),
+        ("big", big),
+        ("zeros", vec![0u8; 100_000]),
+        ("empty", Vec::new()),
+        ("tiny", b"hi".to_vec()),
+    ];
+    for (name, data) in vectors {
+        std::fs::write(dir.join(format!("{name}.orig")), &data).expect("write orig");
+        std::fs::write(dir.join(format!("{name}.deflate")), deflate(&data)).expect("write deflate");
+    }
+}

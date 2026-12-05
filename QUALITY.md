@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.8.0
+# QUALITY.md — CrimsonInstall v0.10.1
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -27,12 +27,20 @@ Unverified; nothing here inflates past the evidence.
 | Context verbs (config, plan, capture/removal logic) | Verified (host) | Parser tests (defaults incl. target inheriting the association's target, order-independent resolution, unknown-extension / reserved-`open` / duplicate / two-defaults rejection, serializer round-trip); plan tests assert the `shell\<verb>` label/Icon/command writes under HKCU and HKLM and the shell-default write for a default verb; install/uninstall post-conditions run against the in-memory `RegistryStore` model: verb keys registered, previous shell default captured in `install.json` and restored, pre-existing and third-party-changed verbs left alone, upgrade carries the original previous shell default; pack rejects a verb target missing from the payload, and a packed project installs its verbs identically |
 | File associations + context verbs on a real PC (registration, Open With listing, right-click menu, Explorer refresh, restore) | Verified | SEAN's field verification run on a real Windows PC (per the run-sheet's Run 5): registration, Open With listing, right-click menus, and restore-on-uninstall all behaved as designed. The documented platform limit stands: Windows 10/11's hash-protected `UserChoice` governs the default handler and cannot be set programmatically — registration + Open With listing is what the installer controls |
 | Packed exe on Windows | Verified | Packed installers were run on a real Windows PC in SEAN's field verification: GUI, install, and uninstall from a packed exe behaved as designed |
-| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.8.0, all green (124 host tests) |
+| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.10.1, all green (148 host tests); CI also cross-checks the Rust DEFLATE encoder against Python zlib (`scripts/crosscheck-deflate.py`) |
 | Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` present with icon + manifest + VERSIONINFO whose strings match `installer.toml` (checked in the gate) |
 | GUI rendering on a real PC | Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01 (the white-label-box defect was fixed in v0.1.1). SEAN's field verification run confirmed the fix and exercised every later GUI addition on a real PC: license view, warning view, Cancel + rollback, result buttons, and the v0.7.0 "Associate file types" checkbox |
 | Actual install / shortcuts / Run key / Apps & Features on a real PC | Verified | SEAN's field verification run executed the run-sheet (`docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1`): COM shortcut creation, the Run key, and the Apps & Features entry all checked out on his PC |
 | UAC elevation flow | Verified | Live prompt/accept observed in SEAN's field verification: system-scope install from a non-elevated process relaunches elevated and completes |
 | Uninstall on a real PC (incl. self-delete scheduling) | Verified | Field-observed in SEAN's verification run: registry/shortcut removal and the reboot-scheduled self-delete behaved as designed |
+| `--version` prints the installer version (`crimsoninstall 0.10.1` from Cargo.toml), not the embedded demo project version | Verified | Host run of the built binary |
+
+## v0.9.0–v0.10.1 delta
+
+- Installer languages (10 built in) and `[[post_install]]` steps: Verified (host) — parser, selection, placeholder, and serializer tests in `tests/v09_tests.rs`; step execution arg expansion and failure reporting tested.
+- v0.10.0 `close_running`, `data_dirs`, `uninstall_remove`, quiet uninstall command: Verified (host) — path-expansion/safety tests (`safe_paths`) and Apps & Features entry tests in `tests/v10_tests.rs`; real-PC behaviour not yet re-run since v0.10.0 (see `docs/FIELD_VERIFICATION.md`).
+- Linux CLI release asset (`CrimsonInstall-v<ver>-x64-linux.tar.gz`): Verified — release workflow run for v0.10.1 built it on ubuntu-latest and published it with its SHA-256 in `SHA256SUMS.txt`; CLI subcommands exercised on the Linux host in this repo's gate.
+- CI DEFLATE cross-check: Verified — new CI step emits Rust-encoded vectors (`CRIMSON_CROSSCHECK_DIR`) and inflates them with Python zlib via `scripts/crosscheck-deflate.py` (7 vectors: text, skewed, all-bytes, 70 KB patterned, zeros, empty, tiny).
 
 ## Wine 11.23 verification run (2026-12-02, v0.8.0)
 

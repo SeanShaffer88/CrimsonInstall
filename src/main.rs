@@ -171,7 +171,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Version => {
-            println!("{} {}", cfg.program_name, cfg.version);
+            println!("crimsoninstall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Action::Install => {
