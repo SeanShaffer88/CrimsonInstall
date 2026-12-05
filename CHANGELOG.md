@@ -21,9 +21,10 @@ Newest first.
   `registry_delete`, or `shortcut`. File actions are locked inside the
   install folder and registry actions only touch HKCU/HKLM — a task can
   never reach outside them.
-- **ARM64 installer included.** Releases now ship a Windows ARM64 build
-  (`CrimsonInstall-v<ver>-arm64-Setup.exe`) for Copilot+ PCs, built with
-  the MSVC ARM64 toolchain in CI.
+- **ARM64 support in CI.** Every build is compile-checked for Windows
+  ARM64 (`aarch64-pc-windows-msvc`), and the release workflow tries to
+  produce a ready-to-run `*-arm64-Setup.exe` (best-effort until a runner
+  image ships the MSVC ARM64 workload).
 - **Optional update check.** `crimsoninstall update --manifest <https-url>`
   (add `--check-only` to just look) downloads a small update manifest
   over HTTPS only, tells you whether a newer version exists (it will not
