@@ -281,9 +281,9 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.6.0. How the installer behaves on a real Windows PC — the actual
-install, the UAC prompt, shortcut creation, file associations,
-uninstall — is **Unverified**. See `QUALITY.md`. A field run-sheet
+v0.10.0. The installer has been field-verified on a real Windows PC —
+install, UAC elevation, shortcuts, file associations, uninstall — and
+end to end under Wine; see `QUALITY.md` for the per-area evidence. A field run-sheet
 is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
 with an automated checker (`scripts/field-verify.ps1`). Pack,
 inspect, strip, and extract are verified on the build host,
