@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+- **Transactional installs:** any failure after extraction (install.json,
+  registry writes, shortcuts, Run entry) now rolls back everything this run
+  created — files, install.json, registry values (restored to their previous
+  state), associations, shortcuts and the Run entry.
+- **Delta upgrades:** reinstalling over our own install skips payload files
+  whose content is unchanged (byte/CRC-32 compared), so upgrades rewrite
+  only what actually changed.
+- **Mid-file cancel:** extraction writes in 1 MiB chunks and checks the
+  cancel flag between chunks, so a large file can be interrupted mid-write
+  (the partial file is removed with the rest of the run's files).
+- **`--keep-data`:** uninstall/clean flag to leave the program's data
+  folders untouched.
+- **ARM64 Windows release asset** (`CrimsonInstall-v<ver>-arm64-Setup.exe`,
+  aarch64-pc-windows-gnullvm) built in CI alongside x64 and Linux.
+- **Stronger DEFLATE:** the encoder now uses lazy matching with hash chains
+  (depth 128, 32 KB window) instead of greedy chain-1 — beats zlib level 6
+  on the cross-check vectors; still dependency-free.
+- **GUI:** the Done-view detail line (e.g. "Installed to …") ends with an
+  ellipsis instead of clipping when the path is too long.
+
 ## [0.10.1] - 2026-12-05
 
 - Release assets now include a Linux build of the command-line tool

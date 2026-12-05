@@ -426,9 +426,9 @@ fn run_cli(cli: &Cli) -> ExitCode {
             // interactive `--uninstall` (Apps & Features) asks.
             let data = existing_data_dirs(&cfg);
             #[allow(unused_mut)]
-            let mut remove_data = cli.action == Action::Clean;
+            let mut remove_data = cli.action == Action::Clean && !cli.keep_data;
             #[cfg(windows)]
-            if !remove_data && !data.is_empty() && !cli.silent && !cli.json {
+            if !remove_data && !cli.keep_data && !data.is_empty() && !cli.silent && !cli.json {
                 let lang = recorded_language(&plan_dir).unwrap_or_else(|| initial_lang(&cfg, None));
                 remove_data = gui::ask_remove_data(&cfg, &lang, &data);
             }
@@ -685,6 +685,7 @@ mod gui {
     const WM_APP_STAGE: u32 = WM_APP + 12;
 
     const SS_CENTER: u32 = 0x0001;
+    const SS_ENDELLIPSIS: u32 = 0x4000;
     const ID_CONTINUE: i32 = 100;
     const ID_RADIO_USER: i32 = 200;
     const ID_RADIO_SYSTEM: i32 = 201;
@@ -1625,7 +1626,16 @@ mod gui {
         );
         set_font(status, header_font);
         let detail = make_control(
-            hwnd, "STATIC", "", SS_CENTER, 20, 118, 500, 28, ID_DETAIL, hinst,
+            hwnd,
+            "STATIC",
+            "",
+            SS_CENTER | SS_ENDELLIPSIS,
+            20,
+            118,
+            500,
+            28,
+            ID_DETAIL,
+            hinst,
         );
         set_font(detail, body_font);
         let progress = CreateWindowExW(

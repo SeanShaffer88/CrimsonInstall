@@ -234,3 +234,108 @@ fn incompressible_entry_round_trips_via_store_fallback() {
     let blob = pack_archive_v2(&entries, Compression::Deflate);
     assert_eq!(unpack_archive(&blob).expect("unpack"), entries);
 }
+
+#[test]
+fn cancel_mid_file_removes_partial_and_written_files() {
+    use crimsoninstall::install::extract_payload_ctx;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = std::env::temp_dir().join(format!(
+        "crimson-midfile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("tmp");
+    // Two files: a small one, then one over the 1 MiB chunk size. The
+    // cancel flag flips after the first file completes, so the second
+    // file is interrupted inside the chunk loop.
+    let big: Vec<u8> = (0..1_500_000u32).map(|i| (i % 253) as u8).collect();
+    let entries = vec![
+        ("small.txt".to_string(), b"hello".to_vec()),
+        ("big.bin".to_string(), big),
+    ];
+    let blob = pack_archive(&entries);
+    let cancel = AtomicBool::new(false);
+    let mut progress = |p: &crimsoninstall::install::ProgressInfo| {
+        if p.files_done == 1 {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    let err = extract_payload_ctx(
+        &blob,
+        &root,
+        false,
+        Some(&cancel),
+        &mut progress,
+        &|_| {},
+        None,
+    )
+    .expect_err("should cancel");
+    assert_eq!(err.to_string(), crimsoninstall::install::ERR_CANCELLED);
+    assert!(!root.join("small.txt").exists(), "written file rolled back");
+    assert!(!root.join("big.bin").exists(), "partial file rolled back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delta_skip_leaves_identical_files_untouched() {
+    use crimsoninstall::install::extract_payload_ctx;
+    let root = std::env::temp_dir().join(format!(
+        "crimson-delta-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("tmp");
+    let entries = vec![
+        ("same.txt".to_string(), b"identical".to_vec()),
+        ("changed.txt".to_string(), b"v1".to_vec()),
+    ];
+    let blob = pack_archive(&entries);
+    let written = extract_payload_ctx(&blob, &root, false, None, &mut |_| {}, &|_| {}, None)
+        .expect("first extract");
+    assert_eq!(written.len(), 2);
+    // Mark the existing files, then "upgrade" with one changed payload.
+    let same_path = root.join("same.txt");
+    let before = std::fs::metadata(&same_path)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+    let new_entries = vec![
+        ("same.txt".to_string(), b"identical".to_vec()),
+        ("changed.txt".to_string(), b"v2-longer".to_vec()),
+    ];
+    let blob2 = pack_archive(&new_entries);
+    let skip = |dest: &Path, data: &[u8]| -> bool {
+        match std::fs::read(dest) {
+            Ok(existing) => existing == data,
+            Err(_) => false,
+        }
+    };
+    let written2 = extract_payload_ctx(
+        &blob2,
+        &root,
+        false,
+        None,
+        &mut |_| {},
+        &|_| {},
+        Some(&skip),
+    )
+    .expect("delta extract");
+    assert_eq!(written2.len(), 1, "only the changed file is rewritten");
+    assert_eq!(written2[0], root.join("changed.txt"));
+    let after = std::fs::metadata(&same_path)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+    assert_eq!(before, after, "identical file was not rewritten");
+    assert_eq!(
+        std::fs::read(root.join("changed.txt")).expect("read"),
+        b"v2-longer"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

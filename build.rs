@@ -510,7 +510,10 @@ fn embed_windows_resources(
     let windres = if cfg!(windows) {
         "windres"
     } else {
-        "x86_64-w64-mingw32-windres"
+        match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => "aarch64-w64-mingw32-windres",
+            _ => "x86_64-w64-mingw32-windres",
+        }
     };
     let status = std::process::Command::new(windres)
         .args([

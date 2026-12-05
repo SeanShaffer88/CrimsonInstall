@@ -108,8 +108,8 @@ committed for the gnullvm test run — it was provided purely via environment va
   A compression crate was weighed and rejected; the reasoning is
   documented in `src/deflate.rs` and the README's Design decisions.
 - Sample payload is a `.bat` demo, by design (see README).
-- Cancel is checked between files, not mid-file; template-scale
-  payloads extract near-instantly per file.
+- Cancel is checked between files and mid-file (1 MiB chunks); a
+  multi-hundred-MB single file can still take up to one chunk to stop.
 - The uninstaller removes the install folder's contents; user data a
   program created elsewhere is the program's own responsibility.
 - Binaries are unsigned, per SEAN's standing rule (no signing unless

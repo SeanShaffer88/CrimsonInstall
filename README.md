@@ -129,8 +129,9 @@ installers, they might.
   it checks free disk space and, if the config sets one, the minimum
   Windows build.
 - **Progress:** files extract on a background thread with a progress
-  bar; the window stays responsive. Cancel stops the install and
-  removes the files this run already wrote.
+  bar; the window stays responsive. Cancel stops the install (checked between
+  files and mid-file, in 1 MiB chunks) and removes the files this run
+  already wrote.
 - **Done:** offers Launch, Open install folder, and View log. On
   failure it offers View log and Copy log path.
 - **Shortcuts and registration:** `.lnk` shortcuts are made with
@@ -205,7 +206,7 @@ installers, they might.
 - **Compression stays dependency-free and auditable.** The DEFLATE
   decoder is complete: it reads stored, fixed-Huffman, and
   dynamic-Huffman blocks. The encoder tokenizes the input with
-  simple greedy matching (chain 1, 32 KB window), then writes both a
+  lazy matching over hash chains (depth 128, 32 KB window), then writes both a
   fixed-Huffman and a dynamic-Huffman block — the dynamic tables are
   built from the payload's actual symbol frequencies, with
   length-limited trees and run-length-coded code lengths — and keeps
@@ -230,7 +231,8 @@ Everything the window can do can be done from the command line:
 | *(no args)* | Open the installer window |
 | `--install` | Install without the window |
 | `--uninstall` | Remove the installed program |
-| `--clean` | Same as `--uninstall` |
+| `--clean` | Same as `--uninstall` (also removes data folders) |
+| `--keep-data` | On uninstall/clean, keep the program's data folders |
 | `--scope user\|system` | Install scope |
 | `--dir <path>` | Custom install directory |
 | `--desktop` / `--no-desktop` | Desktop shortcut on/off |

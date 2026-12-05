@@ -46,6 +46,9 @@ pub struct Cli {
     pub lang: Option<String>,
     /// --optional all|none|<i,j>: which optional post-install steps run.
     pub optional: Option<String>,
+    /// --keep-data: on uninstall/clean, leave the program's data folders
+    /// (data_dirs) and its settings untouched.
+    pub keep_data: bool,
 }
 
 impl Default for Cli {
@@ -66,6 +69,7 @@ impl Default for Cli {
             touched: std::collections::BTreeSet::new(),
             lang: None,
             optional: None,
+            keep_data: false,
         }
     }
 }
@@ -77,6 +81,7 @@ Usage:\n\
   installer.exe --install [options]  Install without the window\n\
   installer.exe --uninstall          Remove the installed program\n\
   installer.exe --clean              Remove program files, shortcuts, registry and data\n\
+  --keep-data             On uninstall/clean, keep the program's data folders\n\
   installer.exe --extract --to <dir> Portable mode: unpack the payload only (no registry/shortcuts/uninstaller)\n\
   installer.exe --verify [--dir <path>]  Check an installed program against its install.json (files, registry, shortcuts)\n\
   installer.exe pack|inspect|strip|extract   Packager mode (see docs/AI_PACKAGING.md)\n\
@@ -116,6 +121,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--install" => cli.action = Action::Install,
             "--uninstall" => cli.action = Action::Uninstall,
             "--clean" => cli.action = Action::Clean,
+            "--keep-data" => cli.keep_data = true,
             "--extract" => cli.action = Action::Extract,
             "--verify" => cli.action = Action::Verify,
             "--help" | "-h" | "/?" => cli.action = Action::Help,

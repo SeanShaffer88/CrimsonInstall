@@ -30,5 +30,7 @@ jobs:
           python scripts/crosscheck-deflate.py "$CRIMSON_CROSSCHECK_DIR"
       - name: Clippy (windows-gnu)
         run: cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - name: Clippy (windows-gnullvm arm64)
+        run: cargo clippy --target aarch64-pc-windows-gnullvm --all-targets -- -D warnings
       - name: Build (release, windows-gnu)
         run: cargo build --release --target x86_64-pc-windows-gnu

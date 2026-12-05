@@ -143,12 +143,20 @@ fn guard_target(path: &Path, root: &Path) -> io::Result<PathBuf> {
 /// Extract the payload archive into `target` (plain form, kept for
 /// callers that need neither progress nor cancellation).
 pub fn extract_payload(blob: &[u8], target: &Path, dry_run: bool) -> io::Result<Vec<PathBuf>> {
-    extract_payload_ctx(blob, target, dry_run, None, &mut |_| {}, &|_| {})
+    extract_payload_ctx(blob, target, dry_run, None, &mut |_| {}, &|_| {}, None)
 }
+
+/// Per-file skip predicate for delta upgrades: given the destination
+/// path and the payload bytes, return true to leave an identical
+/// pre-existing file untouched.
+pub type SkipUnchanged<'a> = Option<&'a dyn Fn(&Path, &[u8]) -> bool>;
 
 /// Extract with progress reporting + cancellation. On cancellation the
 /// files written by THIS call are removed again and an error with the
 /// message `ERR_CANCELLED` is returned; nothing else is touched.
+/// `skip_unchanged` (delta upgrades) is consulted per file with the
+/// destination path and payload bytes; returning true leaves an
+/// identical pre-existing file untouched.
 pub fn extract_payload_ctx(
     blob: &[u8],
     target: &Path,
@@ -156,6 +164,7 @@ pub fn extract_payload_ctx(
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&ProgressInfo),
     after_file: &dyn Fn(usize),
+    skip_unchanged: SkipUnchanged,
 ) -> io::Result<Vec<PathBuf>> {
     let entries = unpack_archive(blob)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -179,11 +188,42 @@ pub fn extract_payload_ctx(
         }
         let rel_path = Path::new(rel);
         let dest = guard_target(rel_path, target)?;
+        let skip = !dry_run && skip_unchanged.map(|s| s(&dest, data)).unwrap_or(false);
+        if skip {
+            bytes_done += data.len() as u64;
+            progress(&ProgressInfo {
+                current_file: rel.clone(),
+                files_done: idx + 1,
+                files_total,
+                bytes_done,
+                bytes_total,
+            });
+            after_file(idx + 1);
+            continue;
+        }
         if !dry_run {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&dest, data)?;
+            // Write in chunks so a cancel request lands mid-file for
+            // large payloads instead of only between files.
+            const CHUNK: usize = 1 << 20;
+            let mut file = fs::File::create(&dest)?;
+            let mut off = 0usize;
+            while off < data.len() {
+                if let Some(flag) = cancel {
+                    if flag.load(Ordering::SeqCst) {
+                        let _ = fs::remove_file(&dest);
+                        for f in &written {
+                            let _ = fs::remove_file(f);
+                        }
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
+                    }
+                }
+                let end = (off + CHUNK).min(data.len());
+                io::Write::write_all(&mut file, &data[off..end])?;
+                off = end;
+            }
         }
         bytes_done += data.len() as u64;
         written.push(dest);
@@ -375,6 +415,20 @@ pub fn perform_install_full(
     };
     let noop_after = |_: usize| {};
     let after_file: &(dyn Fn(usize) + Sync) = ctx.after_file.unwrap_or(&noop_after);
+    // Delta upgrade: when the target already holds our install, leave
+    // files whose content is byte-identical (CRC-32) to the payload.
+    let delta = !ctx.dry_run && prior_record.is_some();
+    let skip_unchanged = |dest: &Path, data: &[u8]| -> bool {
+        if !delta {
+            return false;
+        }
+        match fs::read(dest) {
+            Ok(existing) => {
+                existing == data || crate::bundle::crc32(&existing) == crate::bundle::crc32(data)
+            }
+            Err(_) => false,
+        }
+    };
     let files = extract_payload_ctx(
         payload_blob,
         &dir,
@@ -382,66 +436,113 @@ pub fn perform_install_full(
         ctx.cancel,
         progress,
         after_file,
+        Some(&skip_unchanged),
     )?;
     for f in &files {
         log.line(&format!("wrote {}", f.display()));
     }
     if !ctx.dry_run {
-        // install.json records files + scope + tray/minimized choices
-        // + the association state captured above.
-        let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
-        fs::write(
-            dir.join("install.json"),
-            install_json_lang(
-                cfg,
-                opts,
-                &dir,
-                &rel_files,
-                &assoc_records,
-                ctx.language.as_deref(),
-            ),
-        )?;
-        // The uninstaller is this same binary, copied in as
-        // Uninstall.exe. A PACKED installer copies only its stub
-        // prefix (v0.6.0): uninstall reads install.json + the registry
-        // and never the bundle, so the copy omits it. Template-mode
-        // installs (no bundle) copy the whole file, as before; any
-        // read failure falls back to a plain copy — never fail an
-        // install over this.
-        let uninst = dir.join("Uninstall.exe");
-        if self_exe != uninst && self_exe.exists() {
-            match fs::read(self_exe) {
-                Ok(bytes) => {
-                    let _ = fs::write(&uninst, crate::bundle::uninstaller_bytes(&bytes));
-                }
-                Err(_) => {
-                    let _ = fs::copy(self_exe, &uninst);
+        // Everything after extraction is transactional: if any step
+        // fails, undo this run's files, install.json, registry writes
+        // and shortcuts/Run entry so no partial state is left behind.
+        let mut snapshots: Vec<(&crate::RegistryWrite, bool, Option<String>)> = Vec::new();
+        let post = (|| -> io::Result<()> {
+            // install.json records files + scope + tray/minimized choices
+            // + the association state captured above.
+            let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
+            fs::write(
+                dir.join("install.json"),
+                install_json_lang(
+                    cfg,
+                    opts,
+                    &dir,
+                    &rel_files,
+                    &assoc_records,
+                    ctx.language.as_deref(),
+                ),
+            )?;
+            // The uninstaller is this same binary, copied in as
+            // Uninstall.exe. A PACKED installer copies only its stub
+            // prefix (v0.6.0): uninstall reads install.json + the registry
+            // and never the bundle, so the copy omits it. Template-mode
+            // installs (no bundle) copy the whole file, as before; any
+            // read failure falls back to a plain copy - never fail an
+            // install over this.
+            let uninst = dir.join("Uninstall.exe");
+            if self_exe != uninst && self_exe.exists() {
+                match fs::read(self_exe) {
+                    Ok(bytes) => {
+                        let _ = fs::write(&uninst, crate::bundle::uninstaller_bytes(&bytes));
+                    }
+                    Err(_) => {
+                        let _ = fs::copy(self_exe, &uninst);
+                    }
                 }
             }
-        }
-        // Registry writes (Apps & Features + file associations) go
-        // through the store; shortcuts / Run entry stay in platform.
-        if let Some(s) = &mut store {
-            for w in &plan.registry {
-                s.set_value(w.root, &w.key, &w.name, &w.value);
+            // Registry writes (Apps & Features + file associations) go
+            // through the store; snapshot first so a later failure can
+            // restore the previous state. Shortcuts / Run entry stay
+            // in platform.
+            if let Some(s) = &mut store {
+                for w in &plan.registry {
+                    snapshots.push((
+                        w,
+                        s.key_exists(w.root, &w.key),
+                        s.get_sz(w.root, &w.key, &w.name),
+                    ));
+                    s.set_value(w.root, &w.key, &w.name, &w.value);
+                }
             }
-        }
-        for a in &plan.associations {
-            log.line(&format!(
-                "file association {} -> {} (opens with {})",
-                a.extension, a.prog_id, a.target
-            ));
-            for v in &a.verbs {
+            for a in &plan.associations {
                 log.line(&format!(
-                    "context verb {} on {} ({}): {}",
-                    v.name, a.extension, a.prog_id, v.command
+                    "file association {} -> {} (opens with {})",
+                    a.extension, a.prog_id, a.target
                 ));
+                for v in &a.verbs {
+                    log.line(&format!(
+                        "context verb {} on {} ({}): {}",
+                        v.name, a.extension, a.prog_id, v.command
+                    ));
+                }
             }
+            if !plan.associations.is_empty() {
+                platform::assoc_changed();
+            }
+            platform::after_files(cfg, opts, &dir, &plan);
+            Ok(())
+        })();
+        if let Err(e) = post {
+            log.line(&format!(
+                "install failed after extraction ({e}); rolling back"
+            ));
+            for f in &files {
+                let _ = fs::remove_file(f);
+            }
+            let _ = fs::remove_file(dir.join("install.json"));
+            let _ = fs::remove_file(dir.join("Uninstall.exe"));
+            if let Some(s) = &mut store {
+                for (w, existed_before, old) in &snapshots {
+                    match (existed_before, old) {
+                        (false, _) => s.delete_tree(w.root, &w.key),
+                        (true, Some(v)) => {
+                            s.set_value(w.root, &w.key, &w.name, &crate::RegValue::Sz(v.clone()))
+                        }
+                        (true, None) => s.delete_value(w.root, &w.key, &w.name),
+                    }
+                }
+                if !assoc_records.is_empty() {
+                    crate::remove_associations(
+                        cfg,
+                        plan.registry_root,
+                        &dir,
+                        &assoc_records,
+                        &mut **s,
+                    );
+                }
+            }
+            platform::rollback_after_files(cfg, &dir, &plan);
+            return Err(e);
         }
-        if !plan.associations.is_empty() {
-            platform::assoc_changed();
-        }
-        platform::after_files(cfg, opts, &dir, &plan);
     }
     log.line("install complete");
     let warnings = long_path_warnings(&plan);
@@ -641,6 +742,38 @@ pub mod platform {
         // through the RegistryStore (see perform_install_full).
     }
 
+    /// Undo [`after_files`]: remove the shortcuts and the Run entry a
+    /// failed install created.
+    pub fn rollback_after_files(cfg: &InstallerConfig, dir: &Path, plan: &InstallPlan) {
+        for spec in &plan.shortcuts {
+            match spec.location {
+                ShortcutLocation::Desktop => {
+                    if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
+                        let _ = fs::remove_file(desk.join(format!("{}.lnk", spec.name)));
+                    }
+                }
+                ShortcutLocation::StartMenu => {
+                    let base = if plan.registry_root == "HKLM" {
+                        win::known_folder_path(win::FOLDERID_COMMON_PROGRAMS)
+                    } else {
+                        win::known_folder_path(win::FOLDERID_PROGRAMS)
+                    };
+                    if let Some(programs) = base {
+                        let _ = fs::remove_file(
+                            programs
+                                .join(&cfg.program_name)
+                                .join(format!("{}.lnk", spec.name)),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((name, _cmd)) = &plan.run_entry {
+            let _ = win::delete_run_value(name);
+        }
+        let _ = dir;
+    }
+
     /// The real registry, as a store.
     pub fn registry_store() -> Option<Box<dyn RegistryStore>> {
         Some(Box::new(win::WinRegistry))
@@ -687,6 +820,8 @@ pub mod platform {
         _plan: &InstallPlan,
     ) {
     }
+
+    pub fn rollback_after_files(_cfg: &InstallerConfig, _dir: &Path, _plan: &InstallPlan) {}
     pub fn registry_store() -> Option<Box<dyn RegistryStore>> {
         None
     }

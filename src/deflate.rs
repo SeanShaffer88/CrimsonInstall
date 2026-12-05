@@ -17,8 +17,8 @@
 //! - **One block for the whole input.** No block splitting, so a
 //!   payload whose character changes halfway through gets one
 //!   compromise table for all of it.
-//! - **Greedy, chain-1 LZ77.** Only the single most recent hash match
-//!   is considered; no lazy matching, no chain search. Some matches a
+//! - **Lazy, chain-128 LZ77.** Hash chains with one step of lazy
+//!   evaluation. No block splitting. Some matches a
 //!   real compressor would find are missed.
 //! - **32 KB window** (the DEFLATE maximum, but still a cap):
 //!   repetitions further back than 32 KB are invisible.
@@ -468,45 +468,98 @@ enum Token {
     Match { len: usize, dist: usize },
 }
 
-/// Greedy LZ77: 3-byte hash -> most recent position, chain 1, 32 KB
-/// window. Unchanged from the fixed-only encoder; only the block
-/// serialization around these tokens differs.
-fn tokenize(data: &[u8]) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut table: Vec<i32> = vec![-1; 0x8000];
-    let mut i = 0usize;
-    while i < data.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-        if i + 3 <= data.len() {
-            let h = hash3(data, i);
-            let cand = table[h];
-            table[h] = i as i32;
-            if cand >= 0 {
-                let c = cand as usize;
-                let dist = i - c;
-                if dist <= 32768 {
-                    let max = (data.len() - i).min(258);
-                    let mut l = 0;
-                    while l < max && data[c + l] == data[i + l] {
-                        l += 1;
-                    }
-                    if l >= 3 {
-                        best_len = l;
-                        best_dist = dist;
-                    }
+/// Insert position `i` into its hash chain exactly once (`prev`
+/// initialised to -2 = not inserted).
+fn insert(data: &[u8], i: usize, head: &mut [i32], prev: &mut [i32]) {
+    if i + 3 <= data.len() && prev[i] == -2 {
+        let h = hash3(data, i);
+        prev[i] = head[h];
+        head[h] = i as i32;
+    }
+}
+
+/// Find the longest match for position `i` (>= 3 bytes) by walking the
+/// hash chain, newest first, up to `CHAIN_MAX` candidates, 32 KB window.
+fn find_match(data: &[u8], i: usize, head: &[i32], prev: &[i32]) -> (usize, usize) {
+    const CHAIN_MAX: usize = 128;
+    if i + 3 > data.len() {
+        return (0, 0);
+    }
+    let h = hash3(data, i);
+    let mut cand = head[h];
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    let max = (data.len() - i).min(258);
+    let mut chain = CHAIN_MAX;
+    while cand >= 0 && chain > 0 {
+        let c = cand as usize;
+        if c >= i {
+            cand = prev[c];
+            chain -= 1;
+            continue;
+        }
+        let dist = i - c;
+        if dist > 32768 {
+            break;
+        }
+        if best_len == 0
+            || (c + best_len < data.len()
+                && i + best_len < data.len()
+                && data[c + best_len] == data[i + best_len])
+        {
+            let mut l = 0;
+            while l < max && data[c + l] == data[i + l] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+                best_dist = dist;
+                if l >= max {
+                    break;
                 }
             }
         }
+        cand = prev[c];
+        chain -= 1;
+    }
+    if best_len >= 3 {
+        (best_len, best_dist)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Lazy LZ77: 3-byte hash chains (depth 128, 32 KB window) with one
+/// step of lazy evaluation \u2014 a longer match at `i + 1` wins over the
+/// match at `i`, so one literal is emitted instead. Closes most of the
+/// gap to zlib's lazy matching without block splitting.
+fn tokenize(data: &[u8]) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut head: Vec<i32> = vec![-1; 0x8000];
+    let mut prev: Vec<i32> = vec![-2; data.len()];
+    let mut i = 0usize;
+    while i < data.len() {
+        insert(data, i, &mut head, &mut prev);
+        let (best_len, best_dist) = find_match(data, i, &head, &prev);
         if best_len >= 3 {
+            // Lazy step: a longer match starting at i+1 beats this one.
+            if best_len < 258 {
+                insert(data, i + 1, &mut head, &mut prev);
+                let (nl, _nd) = find_match(data, i + 1, &head, &prev);
+                if nl > best_len {
+                    tokens.push(Token::Lit(data[i]));
+                    i += 1;
+                    continue;
+                }
+            }
             tokens.push(Token::Match {
                 len: best_len,
                 dist: best_dist,
             });
             let end = i + best_len;
             let mut j = i + 1;
-            while j + 3 <= data.len() && j < end {
-                table[hash3(data, j)] = j as i32;
+            while j < end {
+                insert(data, j, &mut head, &mut prev);
                 j += 1;
             }
             i = end;
