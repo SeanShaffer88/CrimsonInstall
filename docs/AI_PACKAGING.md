@@ -292,6 +292,56 @@ only the required steps; an interactive one follows `default`. The GUI's
 elevated relaunch passes `--lang` and `--optional` along. `--json`
 results gain `language` and `post_install_failures`.
 
+Optional components — repeated sections, since v0.12.0. A component is a
+named, optional subset of payload files; the Options view shows one
+checkbox per component and the CLI takes `--components a,b`. Only the
+selected components' files are installed, and the selection is recorded
+in `install.json` as `components[]` (uninstall and `--verify` respect
+it). Files no component claims are the implicit "core" and always
+install:
+
+```toml
+[[component]]
+id = "docs"                   # required; unique; [a-z0-9_-]
+label = "Documentation"       # checkbox text (label.<lang> overrides);
+                              # default = the id
+default = true                # pre-checked when no --components is given
+files = "docs/**;README.txt"  # ";"-separated payload-relative globs
+                              # (* within a segment, ** across, ? one char)
+depends = "core-extras"       # optional; other component ids pulled in
+                              # transitively (must exist; no self-dep)
+```
+
+A payload file may be claimed by at most one component — a double claim
+is a config error at plan/pack time.
+
+Task phases and sandboxed verbs — since v0.12.0. `[[task]]` generalizes
+`[[post_install]]` to four phases and adds whitelisted in-installer
+actions (`verb`) that need no payload program:
+
+```toml
+[[task]]
+phase = "pre_install"         # pre_install | post_install |
+                              # pre_uninstall | post_uninstall
+                              # (default post_install)
+verb = "registry_set"         # instead of run: mkdir | copy | delete |
+                              # registry_set | registry_delete | shortcut
+root = "HKCU"                 # registry verbs: HKCU or HKLM only
+key = "Software\MyApp"
+name = "Installed"
+value = "1"
+
+[[task]]
+phase = "post_install"
+verb = "mkdir"
+path = "data/cache"           # file verbs are confined to the install
+                              # folder; ".." and absolute paths are refused
+```
+
+A `pre_install` task that fails aborts the install before anything is
+written. `{install_dir}` and `{lang}` expand in verb params. `run`/`args`
+still work as in `[[post_install]]`; an entry needs `run` XOR `verb`.
+
 Running copies, program data and stray files — since v0.10.0:
 
 ```toml

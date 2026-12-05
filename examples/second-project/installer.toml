@@ -34,3 +34,17 @@ shareable = true
 open_source = true
 freeware = true
 commercial_use = true
+
+# Optional component (v0.12.0): a checkbox in the Options view; only
+# installed when selected (or via --components docs).
+[[component]]
+id = "docs"
+label = "Documentation"
+default = true
+files = "docs/**"
+
+# Sandboxed task verb (v0.12.0): no payload program needed.
+[[task]]
+phase = "post_install"
+verb = "mkdir"
+path = "data/cache"

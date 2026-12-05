@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.10.1
+# QUALITY.md — CrimsonInstall v0.12.1
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -27,7 +27,7 @@ Unverified; nothing here inflates past the evidence.
 | Context verbs (config, plan, capture/removal logic) | Verified (host) | Parser tests (defaults incl. target inheriting the association's target, order-independent resolution, unknown-extension / reserved-`open` / duplicate / two-defaults rejection, serializer round-trip); plan tests assert the `shell\<verb>` label/Icon/command writes under HKCU and HKLM and the shell-default write for a default verb; install/uninstall post-conditions run against the in-memory `RegistryStore` model: verb keys registered, previous shell default captured in `install.json` and restored, pre-existing and third-party-changed verbs left alone, upgrade carries the original previous shell default; pack rejects a verb target missing from the payload, and a packed project installs its verbs identically |
 | File associations + context verbs on a real PC (registration, Open With listing, right-click menu, Explorer refresh, restore) | Verified | SEAN's field verification run on a real Windows PC (per the run-sheet's Run 5): registration, Open With listing, right-click menus, and restore-on-uninstall all behaved as designed. The documented platform limit stands: Windows 10/11's hash-protected `UserChoice` governs the default handler and cannot be set programmatically — registration + Open With listing is what the installer controls |
 | Packed exe on Windows | Verified | Packed installers were run on a real Windows PC in SEAN's field verification: GUI, install, and uninstall from a packed exe behaved as designed |
-| Gate (fmt, clippy host + windows-gnu, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.10.1, all green (148 host tests); CI also cross-checks the Rust DEFLATE encoder against Python zlib (`scripts/crosscheck-deflate.py`) |
+| Gate (fmt, clippy host + windows-gnu + arm64-msvc, host tests, windows-gnu release build) | Verified | Run locally + CI for v0.12.1, all green (164 host tests); CI also cross-checks the Rust DEFLATE encoder against Python zlib (`scripts/crosscheck-deflate.py`) |
 | Release binary | Partially Verified | windows-gnu release build; PE imports are Windows system DLLs only (incl. the OS `msvcrt.dll`); `.rsrc` present with icon + manifest + VERSIONINFO whose strings match `installer.toml` (checked in the gate) |
 | GUI rendering on a real PC | Verified | v0.1.0 FIELD-EVIDENCED by SEAN's screenshot 2026-12-01 (the white-label-box defect was fixed in v0.1.1). SEAN's field verification run confirmed the fix and exercised every later GUI addition on a real PC: license view, warning view, Cancel + rollback, result buttons, and the v0.7.0 "Associate file types" checkbox |
 | Actual install / shortcuts / Run key / Apps & Features on a real PC | Verified | SEAN's field verification run executed the run-sheet (`docs/FIELD_VERIFICATION.md` + `scripts/field-verify.ps1`): COM shortcut creation, the Run key, and the Apps & Features entry all checked out on his PC |
@@ -83,6 +83,15 @@ sandbox), and Wine does not process `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` at
 Method notes: wine prefix at a user prefix (`WINEPREFIX`), all paths per-user; the FreeType
 warning on Wine's stderr is cosmetic (GUI font loading only). No toolchain config was
 committed for the gnullvm test run — it was provided purely via environment variables.
+
+## v0.12.x delta (field-verified 2026-12-05, runs 7–10 of docs/FIELD_VERIFICATION.md passed)
+
+- Components (`[[component]]`, GUI checkboxes + `--components`, `install.json` `components[]`): Verified — parser/glob/validation/selection/plan tests plus field Run 8 (GUI checkboxes, CLI selection, upgrade semantics, `--verify`).
+- Task phases (`[[task]]` pre/post install/uninstall): Verified — parse/round-trip tests plus field Run 9 (pre_install abort, uninstall tasks in the log).
+- Sandboxed task verbs (`mkdir`/`copy`/`delete`/`registry_set`/`registry_delete`/`shortcut`): Verified (host) — execution tests incl. `..` escape refusal; field Run 9. `guard_target` now rejects `..`/absolute/colon explicitly (`components()` does not normalize `..`).
+- Transactional rollback restoring prior content (cancel, extraction write error, post-extraction failure): Verified — host regression tests (cancel-during-upgrade, write-error-during-extraction) plus field Run 7 (failed upgrade restores the old version byte-identical).
+- Update channel (`update --manifest <https-url> [--check-only]`): Verified (host) for manifest parsing, version decisions, SHA-256 download verification with an injected fetcher; HTTPS-only WinHTTP fetch exercised in field Run 10 (check-only, download+verify, tamper refusal, http refusal).
+- ARM64: compile-gated in CI (`aarch64-pc-windows-msvc`); the release's arm64 exe is best-effort (`continue-on-error`) until a runner image ships the MSVC ARM64 workload — a self-hosted runner with "MSVC v143 C++ ARM64 build tools" makes it green automatically.
 
 ## Known limitations
 
