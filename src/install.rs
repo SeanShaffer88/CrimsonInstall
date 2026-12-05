@@ -148,13 +148,43 @@ fn guard_target(path: &Path, root: &Path) -> io::Result<PathBuf> {
 /// Extract the payload archive into `target` (plain form, kept for
 /// callers that need neither progress nor cancellation).
 pub fn extract_payload(blob: &[u8], target: &Path, dry_run: bool) -> io::Result<Vec<PathBuf>> {
-    extract_payload_ctx(blob, target, dry_run, None, &mut |_| {}, &|_| {}, None)
+    extract_payload_ctx(
+        blob,
+        target,
+        dry_run,
+        None,
+        &mut |_| {},
+        &|_| {},
+        None,
+        &mut Vec::new(),
+    )
 }
 
 /// Per-file skip predicate for delta upgrades: given the destination
 /// path and the payload bytes, return true to leave an identical
 /// pre-existing file untouched.
 pub type SkipUnchanged<'a> = Option<&'a dyn Fn(&Path, &[u8]) -> bool>;
+
+/// Rollback journal: (path, content before this run touched it;
+/// `None` = the file did not exist). [`restore_log`] puts everything
+/// back exactly as it was, so a failed UPGRADE restores the old files
+/// instead of deleting them.
+pub type RestoreLog = Vec<(PathBuf, Option<Vec<u8>>)>;
+
+/// Undo a [`RestoreLog`], newest first: restore prior content where the
+/// file existed, delete it where this run created it.
+pub fn restore_log(log: &RestoreLog) {
+    for (path, prior) in log.iter().rev() {
+        match prior {
+            Some(bytes) => {
+                let _ = fs::write(path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
 
 /// Extract with progress reporting + cancellation. On cancellation the
 /// files written by THIS call are removed again and an error with the
@@ -170,6 +200,7 @@ pub fn extract_payload_ctx(
     progress: &mut dyn FnMut(&ProgressInfo),
     after_file: &dyn Fn(usize),
     skip_unchanged: SkipUnchanged,
+    prior: &mut RestoreLog,
 ) -> io::Result<Vec<PathBuf>> {
     let entries = unpack_archive(blob)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -184,10 +215,9 @@ pub fn extract_payload_ctx(
     for (idx, (rel, data)) in real.iter().enumerate() {
         if let Some(flag) = cancel {
             if flag.load(Ordering::SeqCst) {
-                // Roll back this run's files; leave pre-existing files.
-                for f in &written {
-                    let _ = fs::remove_file(f);
-                }
+                // Roll back this run's files, restoring prior content
+                // where an older file was overwritten.
+                restore_log(prior);
                 return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
             }
         }
@@ -213,15 +243,16 @@ pub fn extract_payload_ctx(
             // Write in chunks so a cancel request lands mid-file for
             // large payloads instead of only between files.
             const CHUNK: usize = 1 << 20;
+            // Journal the previous content BEFORE truncating the file,
+            // so a cancel mid-write can put the old bytes back.
+            prior.push((dest.clone(), fs::read(&dest).ok()));
             let mut file = fs::File::create(&dest)?;
             let mut off = 0usize;
             while off < data.len() {
                 if let Some(flag) = cancel {
                     if flag.load(Ordering::SeqCst) {
-                        let _ = fs::remove_file(&dest);
-                        for f in &written {
-                            let _ = fs::remove_file(f);
-                        }
+                        drop(file);
+                        restore_log(prior);
                         return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
                     }
                 }
@@ -455,6 +486,7 @@ pub fn perform_install_full(
             Err(_) => false,
         }
     };
+    let mut restore: RestoreLog = Vec::new();
     let files = extract_payload_ctx(
         payload_blob,
         &dir,
@@ -463,6 +495,7 @@ pub fn perform_install_full(
         progress,
         after_file,
         Some(&skip_unchanged),
+        &mut restore,
     )?;
     for f in &files {
         log.line(&format!("wrote {}", f.display()));
@@ -476,8 +509,10 @@ pub fn perform_install_full(
             // install.json records files + scope + tray/minimized choices
             // + the association state captured above.
             let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
+            let ij = dir.join("install.json");
+            restore.push((ij.clone(), fs::read(&ij).ok()));
             fs::write(
-                dir.join("install.json"),
+                ij,
                 install_json_lang(
                     cfg,
                     opts,
@@ -496,6 +531,7 @@ pub fn perform_install_full(
             // install over this.
             let uninst = dir.join("Uninstall.exe");
             if self_exe != uninst && self_exe.exists() {
+                restore.push((uninst.clone(), fs::read(&uninst).ok()));
                 match fs::read(self_exe) {
                     Ok(bytes) => {
                         let _ = fs::write(&uninst, crate::bundle::uninstaller_bytes(&bytes));
@@ -541,11 +577,9 @@ pub fn perform_install_full(
             log.line(&format!(
                 "install failed after extraction ({e}); rolling back"
             ));
-            for f in &files {
-                let _ = fs::remove_file(f);
-            }
-            let _ = fs::remove_file(dir.join("install.json"));
-            let _ = fs::remove_file(dir.join("Uninstall.exe"));
+            // Restore prior file contents (a failed UPGRADE puts the old
+            // app back) instead of deleting what this run wrote.
+            restore_log(&restore);
             if let Some(s) = &mut store {
                 for (w, existed_before, old) in &snapshots {
                     match (existed_before, old) {

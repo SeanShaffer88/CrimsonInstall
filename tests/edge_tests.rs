@@ -271,6 +271,7 @@ fn cancel_mid_file_removes_partial_and_written_files() {
         &mut progress,
         &|_| {},
         None,
+        &mut Vec::new(),
     )
     .expect_err("should cancel");
     assert_eq!(err.to_string(), crimsoninstall::install::ERR_CANCELLED);
@@ -296,8 +297,17 @@ fn delta_skip_leaves_identical_files_untouched() {
         ("changed.txt".to_string(), b"v1".to_vec()),
     ];
     let blob = pack_archive(&entries);
-    let written = extract_payload_ctx(&blob, &root, false, None, &mut |_| {}, &|_| {}, None)
-        .expect("first extract");
+    let written = extract_payload_ctx(
+        &blob,
+        &root,
+        false,
+        None,
+        &mut |_| {},
+        &|_| {},
+        None,
+        &mut Vec::new(),
+    )
+    .expect("first extract");
     assert_eq!(written.len(), 2);
     // Mark the existing files, then "upgrade" with one changed payload.
     let same_path = root.join("same.txt");
@@ -324,6 +334,7 @@ fn delta_skip_leaves_identical_files_untouched() {
         &mut |_| {},
         &|_| {},
         Some(&skip),
+        &mut Vec::new(),
     )
     .expect("delta extract");
     assert_eq!(written2.len(), 1, "only the changed file is rewritten");
@@ -337,5 +348,57 @@ fn delta_skip_leaves_identical_files_untouched() {
         std::fs::read(root.join("changed.txt")).expect("read"),
         b"v2-longer"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_during_upgrade_restores_overwritten_file() {
+    use crimsoninstall::install::extract_payload_ctx;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = std::env::temp_dir().join(format!(
+        "crimson-restore-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("tmp");
+    // Simulate an existing install: old content on disk.
+    std::fs::write(root.join("app.exe"), b"OLD-BUILD").expect("seed old");
+    std::fs::write(root.join("new.dll"), b"OLD-DLL").expect("seed old dll");
+    // Upgrade payload overwrites app.exe and adds big.bin.
+    let big: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+    let entries = vec![
+        ("app.exe".to_string(), b"NEW-BUILD".to_vec()),
+        ("big.bin".to_string(), big),
+    ];
+    let blob = pack_archive(&entries);
+    let cancel = AtomicBool::new(false);
+    let mut progress = |p: &crimsoninstall::install::ProgressInfo| {
+        if p.files_done == 1 {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    let mut prior: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let err = extract_payload_ctx(
+        &blob,
+        &root,
+        false,
+        Some(&cancel),
+        &mut progress,
+        &|_| {},
+        None,
+        &mut prior,
+    )
+    .expect_err("should cancel");
+    assert_eq!(err.to_string(), crimsoninstall::install::ERR_CANCELLED);
+    // The overwritten app.exe must hold the OLD bytes again, and the
+    // new big.bin must not exist.
+    assert_eq!(
+        std::fs::read(root.join("app.exe")).expect("read"),
+        b"OLD-BUILD"
+    );
+    assert!(!root.join("big.bin").exists());
     let _ = std::fs::remove_dir_all(&root);
 }

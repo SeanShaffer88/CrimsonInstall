@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- **Fix: failed upgrades now restore, not delete.** The post-extraction
+  rollback (and cancel) journaled only "what this run wrote" and deleted
+  it — on an upgrade that removed files the old install needed. Both now
+  restore the previous file contents (including the old install.json and
+  Uninstall.exe), so a failed upgrade leaves the old app intact.
+
 - **Components (`[[component]]`):** optional payload subsets with
   checkboxes in the Options view and `--components a,b` on the CLI.
   Component-owned files install only when selected; the selection is
