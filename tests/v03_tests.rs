@@ -105,6 +105,7 @@ fn plan_carries_shortcuts_registry_and_run() {
     let opts = InstallOptions {
         autostart: true,
         start_minimized: true,
+        components: None,
         ..InstallOptions::from_config(&cfg)
     };
     let blob = pack_archive(&[

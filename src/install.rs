@@ -25,6 +25,9 @@ pub struct InstallOptions {
     pub autostart: bool,
     pub run_in_tray: bool,
     pub start_minimized: bool,
+    /// Explicit component selection (`--components a,b`); `None` = config
+    /// defaults. Component-owned payload files install only when selected.
+    pub components: Option<Vec<String>>,
 }
 
 impl Default for InstallOptions {
@@ -38,6 +41,7 @@ impl Default for InstallOptions {
             autostart: false,
             run_in_tray: false,
             start_minimized: false,
+            components: None,
         }
     }
 }
@@ -54,6 +58,7 @@ impl InstallOptions {
             autostart: cfg.default_autostart,
             run_in_tray: cfg.default_tray,
             start_minimized: cfg.default_minimized,
+            components: None,
         }
     }
 }
@@ -406,6 +411,27 @@ pub fn perform_install_full(
             }
         }
         fs::create_dir_all(&dir)?;
+        // Pre-install tasks run after the collision/space checks but
+        // before anything is written; a failure aborts the install
+        // (the post-extraction transaction has nothing to undo yet).
+        let pre = run_tasks(
+            cfg,
+            crate::TaskPhase::PreInstall,
+            &dir,
+            ctx.language.as_deref().unwrap_or("en"),
+            &vec![true; cfg.post_install.len()],
+            &process_env,
+            &|p| p.exists(),
+            &mut spawn_program,
+            log,
+        );
+        if !pre.is_empty() {
+            let _ = fs::remove_dir(&dir);
+            return Err(io::Error::other(format!(
+                "pre_install task failed: {}",
+                pre.join("; ")
+            )));
+        }
     }
 
     let mut noop_progress = |_: &ProgressInfo| {};
@@ -642,6 +668,12 @@ pub fn perform_uninstall_store(
     let plan = uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir);
     let dir = plan.install_dir.clone();
     log.line(&format!("uninstall dir: {}", dir.display()));
+    let lang = fs::read_to_string(dir.join("install.json"))
+        .ok()
+        .and_then(|t| parse_install_json(&t))
+        .and_then(|r| r.language)
+        .unwrap_or_else(|| "en".to_string());
+    let all = vec![true; cfg.post_install.len()];
     if !dry_run {
         if !plan.associations.is_empty() {
             let mut fallback_store = platform::registry_store();
@@ -659,6 +691,20 @@ pub fn perform_uninstall_store(
                 platform::assoc_changed();
             }
         }
+        let pre = run_tasks(
+            cfg,
+            crate::TaskPhase::PreUninstall,
+            &dir,
+            &lang,
+            &all,
+            &process_env,
+            &|p| p.exists(),
+            &mut spawn_program,
+            log,
+        );
+        for f in &pre {
+            log.line(f);
+        }
         platform::before_file_removal(cfg, scope, &dir, &plan);
         if dir.exists() {
             // Remove everything except a running Uninstall.exe copy,
@@ -674,6 +720,22 @@ pub fn perform_uninstall_store(
                 }
             }
             let _ = fs::remove_dir(&dir);
+        }
+    }
+    if !dry_run {
+        let post = run_tasks(
+            cfg,
+            crate::TaskPhase::PostUninstall,
+            &dir,
+            &lang,
+            &all,
+            &process_env,
+            &|p| p.exists(),
+            &mut spawn_program,
+            log,
+        );
+        for f in &post {
+            log.line(f);
         }
     }
     log.line("uninstall complete");
@@ -911,18 +973,54 @@ pub fn run_post_install(
     runner: &mut dyn FnMut(&Path, &str, bool) -> io::Result<i32>,
     log: &mut InstallLog,
 ) -> Vec<String> {
+    run_tasks(
+        cfg,
+        crate::TaskPhase::PostInstall,
+        dir,
+        lang,
+        chosen,
+        env,
+        exists,
+        runner,
+        log,
+    )
+}
+
+/// Run the tasks of one phase. `chosen` indexes into `cfg.post_install`
+/// (all phases share the list; the GUI/CLI only exposes optional
+/// post_install steps). Non-optional steps always run.
+#[allow(clippy::too_many_arguments)]
+pub fn run_tasks(
+    cfg: &InstallerConfig,
+    phase: crate::TaskPhase,
+    dir: &Path,
+    lang: &str,
+    chosen: &[bool],
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&Path) -> bool,
+    runner: &mut dyn FnMut(&Path, &str, bool) -> io::Result<i32>,
+    log: &mut InstallLog,
+) -> Vec<String> {
     let mut failures = Vec::new();
     for (i, step) in cfg.post_install.iter().enumerate() {
+        if step.phase != phase {
+            continue;
+        }
         if let Some(found) = step.detect(env, exists) {
             log.line(&format!(
-                "post_install {i} ({}) skipped: found {}",
+                "{} {i} ({}) skipped: found {}",
+                step.phase.as_str(),
                 step.run,
                 found.display()
             ));
             continue;
         }
         if !chosen.get(i).copied().unwrap_or(false) {
-            log.line(&format!("post_install {i} ({}) not selected", step.run));
+            log.line(&format!(
+                "{} {i} ({}) not selected",
+                step.phase.as_str(),
+                step.run
+            ));
             continue;
         }
         let exe = step
@@ -931,16 +1029,29 @@ pub fn run_post_install(
             .filter(|c| !c.is_empty())
             .fold(dir.to_path_buf(), |p, c| p.join(c));
         let args = step.expanded_args(lang, dir);
-        log.line(&format!("post_install {i}: {} {}", exe.display(), args));
+        log.line(&format!(
+            "{} {i}: {} {}",
+            step.phase.as_str(),
+            exe.display(),
+            args
+        ));
         match runner(&exe, &args, step.wait) {
-            Ok(0) => log.line(&format!("post_install {i} finished")),
+            Ok(0) => log.line(&format!("{} {i} finished", step.phase.as_str())),
             Ok(code) => {
-                let m = format!("post_install {i} ({}) exited with code {code}", step.run);
+                let m = format!(
+                    "{} {i} ({}) exited with code {code}",
+                    step.phase.as_str(),
+                    step.run
+                );
                 log.line(&m);
                 failures.push(m);
             }
             Err(e) => {
-                let m = format!("post_install {i} ({}) could not start: {e}", step.run);
+                let m = format!(
+                    "{} {i} ({}) could not start: {e}",
+                    step.phase.as_str(),
+                    step.run
+                );
                 log.line(&m);
                 failures.push(m);
             }

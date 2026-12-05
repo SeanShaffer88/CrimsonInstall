@@ -226,8 +226,14 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
         ));
     }
     for p in &cfg.post_install {
+        let header = if p.phase == crate::TaskPhase::PostInstall {
+            "[[post_install]]"
+        } else {
+            "[[task]]"
+        };
         s.push_str(&format!(
-            "[[post_install]]
+            "{header}
+phase = {}
 run = {}
 args = {}
 label = {}
@@ -237,6 +243,7 @@ detect_on_path = {}
 default = {}
 wait = {}
 ",
+            p.phase.as_str(),
             toml_string(&p.run),
             toml_string(&p.args),
             toml_string(&p.label),
@@ -252,6 +259,19 @@ wait = {}
 ",
                 toml_string(v)
             ));
+        }
+    }
+    for c in &cfg.components {
+        s.push_str(&format!(
+            "[[component]]\nid = {}\nlabel = {}\ndefault = {}\nfiles = {}\ndepends = {}\n",
+            toml_string(&c.id),
+            toml_string(&c.label),
+            c.default,
+            toml_string(&c.files.join(";")),
+            toml_string(&c.depends.join(";")),
+        ));
+        for ((key, lang), v) in &c.localized {
+            s.push_str(&format!("{key}.{lang} = {}\n", toml_string(v)));
         }
     }
     for v in &cfg.context_verbs {

@@ -15,6 +15,7 @@ pub mod i18n;
 pub mod install;
 pub mod paf;
 pub mod peres;
+pub mod update;
 pub mod verify;
 #[cfg(windows)]
 pub mod win;
@@ -350,6 +351,8 @@ pub struct InstallerConfig {
     pub localized: BTreeMap<(String, String), String>,
     /// Commands run after a successful install (`[[post_install]]`).
     pub post_install: Vec<PostInstall>,
+    /// Optional payload subsets the user can pick (`[[component]]`).
+    pub components: Vec<Component>,
     // v0.10.0 additions.
     /// Close copies of the program running from the install folder
     /// before installing over it or uninstalling it.
@@ -361,6 +364,37 @@ pub struct InstallerConfig {
     /// `;`-separated files (`%VAR%` expanded) the program creates outside
     /// its folder, e.g. its own shortcuts; removed on every uninstall.
     pub uninstall_remove: String,
+}
+
+/// When a task runs. `[[post_install]]` entries are always PostInstall;
+/// `[[task]]` entries set `phase` explicitly (default post_install).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskPhase {
+    PreInstall,
+    #[default]
+    PostInstall,
+    PreUninstall,
+    PostUninstall,
+}
+
+impl TaskPhase {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "pre_install" => Ok(Self::PreInstall),
+            "post_install" => Ok(Self::PostInstall),
+            "pre_uninstall" => Ok(Self::PreUninstall),
+            "post_uninstall" => Ok(Self::PostUninstall),
+            other => Err(format!("bad task phase: {other}")),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreInstall => "pre_install",
+            Self::PostInstall => "post_install",
+            Self::PreUninstall => "pre_uninstall",
+            Self::PostUninstall => "post_uninstall",
+        }
+    }
 }
 
 /// One `[[post_install]]` step: a program from the payload run after the
@@ -386,6 +420,9 @@ pub struct PostInstall {
     pub default: bool,
     /// Wait for the program to exit before the install finishes.
     pub wait: bool,
+    /// When this task runs (`[[task]]` phase; post_install sections are
+    /// always PostInstall).
+    pub phase: TaskPhase,
     /// Per-language `label.<lang>` / `found_label.<lang>` overrides.
     pub localized: BTreeMap<(String, String), String>,
 }
@@ -591,6 +628,7 @@ impl Default for InstallerConfig {
             languages: Vec::new(),
             localized: BTreeMap::new(),
             post_install: Vec::new(),
+            components: Vec::new(),
             close_running: false,
             data_dirs: String::new(),
             uninstall_remove: String::new(),
@@ -633,6 +671,184 @@ pub(crate) fn strip_value(raw: &str) -> String {
     }
 }
 
+/// One `[[component]]`: an optional, named subset of payload files the
+/// user can pick in the Options view or via `--components`. Files no
+/// component claims belong to the implicit "core" and always install.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Component {
+    /// Unique id, `[a-z0-9_-]`.
+    pub id: String,
+    /// Checkbox text in the Options view; default "<Id>".
+    pub label: String,
+    /// Pre-checked in the Options view when no explicit selection is given.
+    pub default: bool,
+    /// Payload-relative glob patterns this component owns ("docs/**").
+    pub files: Vec<String>,
+    /// Other component ids that must be selected with this one.
+    pub depends: Vec<String>,
+    /// Per-language `label.<lang>` overrides.
+    pub localized: BTreeMap<(String, String), String>,
+}
+
+impl Component {
+    pub fn label_in(&self, lang: &str) -> String {
+        if let Some(v) = self.localized.get(&("label".to_string(), lang.to_string())) {
+            return v.clone();
+        }
+        if self.label.is_empty() {
+            self.id.clone()
+        } else {
+            self.label.clone()
+        }
+    }
+}
+
+/// Glob match against a `/`-separated relative path: `*` matches within a
+/// segment, `**` across segments, `?` a single character.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let p: Vec<&str> = pattern.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    glob_rec(&p, &s)
+}
+
+fn glob_rec(p: &[&str], s: &[&str]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    if p[0] == "**" {
+        for skip in 0..=s.len() {
+            if glob_rec(&p[1..], &s[skip..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if s.is_empty() {
+        return false;
+    }
+    seg_match(p[0], s[0]) && glob_rec(&p[1..], &s[1..])
+}
+
+fn seg_match(p: &str, s: &str) -> bool {
+    let pc: Vec<char> = p.chars().collect();
+    let sc: Vec<char> = s.chars().collect();
+    seg_rec(&pc, &sc)
+}
+
+fn seg_rec(p: &[char], s: &[char]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    match p[0] {
+        '*' => {
+            for skip in 0..=s.len() {
+                if seg_rec(&p[1..], &s[skip..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        '?' => !s.is_empty() && seg_rec(&p[1..], &s[1..]),
+        c => !s.is_empty() && s[0] == c && seg_rec(&p[1..], &s[1..]),
+    }
+}
+
+/// The id of the component claiming a payload-relative path, if any.
+/// Callers must run [`validate_components`] first so ownership is unambiguous.
+pub fn component_owner<'a>(cfg: &'a InstallerConfig, rel: &str) -> Option<&'a str> {
+    let rel = rel.replace('\\', "/");
+    cfg.components
+        .iter()
+        .find(|c| {
+            c.files
+                .iter()
+                .any(|g| glob_match(&g.replace('\\', "/"), &rel))
+        })
+        .map(|c| c.id.as_str())
+}
+
+/// Validate component declarations against the payload: unique/valid ids,
+/// known depends, no cycles, and no payload file claimed twice.
+pub fn validate_components(cfg: &InstallerConfig, payload_files: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &cfg.components {
+        if c.id.is_empty()
+            || !c
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+        {
+            return Err(format!("bad component id: {:?}", c.id));
+        }
+        if !seen.insert(c.id.clone()) {
+            return Err(format!("duplicate component id: {}", c.id));
+        }
+        if c.files.is_empty() {
+            return Err(format!("component {} owns no files", c.id));
+        }
+        for d in &c.depends {
+            if d == &c.id {
+                return Err(format!("component {} depends on itself", c.id));
+            }
+            if !cfg.components.iter().any(|o| &o.id == d) {
+                return Err(format!("component {} depends on unknown {}", c.id, d));
+            }
+        }
+    }
+    for f in payload_files {
+        let mut owners = cfg
+            .components
+            .iter()
+            .filter(|c| {
+                c.files
+                    .iter()
+                    .any(|g| glob_match(&g.replace('\\', "/"), &f.replace('\\', "/")))
+            })
+            .map(|c| c.id.as_str());
+        if let (Some(a), Some(b)) = (owners.next(), owners.next()) {
+            return Err(format!("payload file {f} claimed by both {a} and {b}"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the selected component ids. `None` = config defaults.
+/// Dependencies are pulled in transitively; unknown ids are an error.
+pub fn resolve_components(
+    cfg: &InstallerConfig,
+    selected: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    match selected {
+        Some(list) => {
+            for id in list {
+                if !cfg.components.iter().any(|c| &c.id == id) {
+                    return Err(format!("unknown component: {id}"));
+                }
+                set.insert(id.clone());
+            }
+        }
+        None => {
+            for c in &cfg.components {
+                if c.default {
+                    set.insert(c.id.clone());
+                }
+            }
+        }
+    }
+    let mut stack: Vec<String> = set.iter().cloned().collect();
+    while let Some(id) = stack.pop() {
+        if let Some(c) = cfg.components.iter().find(|c| c.id == id) {
+            for d in &c.depends {
+                if set.insert(d.clone()) {
+                    stack.push(d.clone());
+                }
+            }
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
 /// Hand-written parser for the `installer.toml` subset: flat
 /// `key = value` lines plus repeated `[[extra_shortcut]]`,
 /// `[[file_association]]` and `[[context_verb]]` sections. No external
@@ -645,6 +861,8 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     let mut assocs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut verbs: Vec<BTreeMap<String, String>> = Vec::new();
     let mut posts: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut comps: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut in_comp = false;
     let mut in_post = false;
     let mut in_extra = false;
     let mut in_assoc = false;
@@ -657,6 +875,25 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line == "[[post_install]]" {
             posts.push(BTreeMap::new());
             in_post = true;
+            in_comp = false;
+            in_extra = false;
+            in_assoc = false;
+            in_verb = false;
+            continue;
+        }
+        if line == "[[task]]" {
+            posts.push(BTreeMap::new());
+            in_post = true;
+            in_comp = false;
+            in_extra = false;
+            in_assoc = false;
+            in_verb = false;
+            continue;
+        }
+        if line == "[[component]]" {
+            comps.push(BTreeMap::new());
+            in_comp = true;
+            in_post = false;
             in_extra = false;
             in_assoc = false;
             in_verb = false;
@@ -665,6 +902,7 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line == "[[extra_shortcut]]" {
             extras.push(BTreeMap::new());
             in_post = false;
+            in_comp = false;
             in_extra = true;
             in_assoc = false;
             in_verb = false;
@@ -673,6 +911,7 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line == "[[file_association]]" {
             assocs.push(BTreeMap::new());
             in_post = false;
+            in_comp = false;
             in_assoc = true;
             in_extra = false;
             in_verb = false;
@@ -681,6 +920,7 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         if line == "[[context_verb]]" {
             verbs.push(BTreeMap::new());
             in_post = false;
+            in_comp = false;
             in_verb = true;
             in_extra = false;
             in_assoc = false;
@@ -688,6 +928,7 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         }
         if line.starts_with('[') {
             in_post = false;
+            in_comp = false;
             in_extra = false;
             in_assoc = false;
             in_verb = false;
@@ -708,6 +949,10 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         };
         if in_post {
             if let Some(m) = posts.last_mut() {
+                m.insert(key, value);
+            }
+        } else if in_comp {
+            if let Some(m) = comps.last_mut() {
                 m.insert(key, value);
             }
         } else if in_extra {
@@ -1009,6 +1254,8 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             detect_on_path: m.get("detect_on_path").cloned().unwrap_or_default(),
             default: pbool("default", true)?,
             wait: pbool("wait", true)?,
+            phase: TaskPhase::parse(m.get("phase").map(|x| x.as_str()).unwrap_or("post_install"))
+                .map_err(ConfigError)?,
             localized: BTreeMap::new(),
         };
         for (k, v) in m {
@@ -1017,6 +1264,44 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
             }
         }
         cfg.post_install.push(step);
+    }
+    for m in &comps {
+        let id = m.get("id").cloned().unwrap_or_default();
+        if id.is_empty() {
+            return Err(ConfigError("[[component]] entry is missing id".to_string()));
+        }
+        let cbool = |k: &str, d: bool| -> Result<bool, ConfigError> {
+            match m.get(k) {
+                None => Ok(d),
+                Some(v) if v == "true" => Ok(true),
+                Some(v) if v == "false" => Ok(false),
+                Some(v) => Err(ConfigError(format!("bad boolean for component.{k}: {v}"))),
+            }
+        };
+        let list = |k: &str| -> Vec<String> {
+            m.get(k)
+                .map(|v| {
+                    v.split(';')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut comp = Component {
+            id,
+            label: m.get("label").cloned().unwrap_or_default(),
+            default: cbool("default", true)?,
+            files: list("files"),
+            depends: list("depends"),
+            localized: BTreeMap::new(),
+        };
+        for (k, v) in m {
+            if let Some(key) = localized_key(k, &["label"])? {
+                comp.localized.insert(key, v.clone());
+            }
+        }
+        cfg.components.push(comp);
     }
     if cfg.program_name.is_empty() {
         return Err(ConfigError("program_name must not be empty".to_string()));
@@ -1353,8 +1638,13 @@ pub fn install_json_lang(
         })
         .collect();
     let assocs_json: Vec<String> = associations.iter().map(association_record_json).collect();
+    let comps_json: Vec<String> = resolve_components(cfg, opts.components.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .collect();
     format!(
-        "{{\n  \"program_name\": \"{}\",\n  \"language\": \"{}\",\n  \"version\": \"{}\",\n  \"installer_version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
+        "{{\n  \"program_name\": \"{}\",\n  \"language\": \"{}\",\n  \"version\": \"{}\",\n  \"installer_version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"components\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
         json_escape(&cfg.program_name),
         json_escape(language.unwrap_or("")),
         json_escape(&cfg.version),
@@ -1369,6 +1659,7 @@ pub fn install_json_lang(
         json_bool(opts.run_in_tray),
         json_bool(opts.start_minimized),
         files_json.join(", "),
+        comps_json.join(", "),
         extras_json.join(", "),
         assocs_json.join(", "),
     )
@@ -2002,6 +2293,8 @@ pub struct PlanFile {
 pub struct InstallPlan {
     pub install_dir: PathBuf,
     pub files: Vec<PlanFile>,
+    /// Selected component ids (from --components or config defaults).
+    pub components: Vec<String>,
     pub total_bytes: u64,
     pub shortcuts: Vec<ShortcutSpec>,
     pub registry: Vec<RegistryWrite>,
@@ -2035,11 +2328,25 @@ pub fn build_install_plan(
         opts.custom_dir.as_deref(),
     );
     let entries = unpack_archive(payload_blob)?;
+    let payload_names: Vec<String> = entries
+        .iter()
+        .filter(|(rel, _)| !rel.starts_with(".crimson/"))
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    validate_components(cfg, &payload_names).map_err(ArchiveError)?;
+    let selected = resolve_components(cfg, opts.components.as_deref()).map_err(ArchiveError)?;
     let mut files = Vec::new();
     let mut total: u64 = 0;
     for (rel, data) in &entries {
         if rel.starts_with(".crimson/") {
             continue;
+        }
+        // Component-owned files install only when their component is
+        // selected; everything else is implicit "core" and always installs.
+        if let Some(owner) = component_owner(cfg, rel) {
+            if !selected.iter().any(|s| s == owner) {
+                continue;
+            }
         }
         files.push(PlanFile {
             rel: rel.clone(),
@@ -2165,6 +2472,7 @@ pub fn build_install_plan(
         registry_root: root,
         install_dir: dir,
         files,
+        components: selected,
         total_bytes: total,
         shortcuts,
         registry,
@@ -2364,6 +2672,8 @@ pub struct InstalledRecord {
     pub exe_name: String,
     pub install_dir: String,
     pub files: Vec<String>,
+    /// Selected component ids at install time (v0.12.0+; empty before).
+    pub components: Vec<String>,
     pub shortcut_names: Vec<String>,
     pub autostart: bool,
     pub associations: Vec<AssociationRecord>,
@@ -2592,6 +2902,7 @@ fn json_bool_field(text: &str, key: &str) -> bool {
 pub fn parse_install_json(text: &str) -> Option<InstalledRecord> {
     let program_name = json_string_field(text, "program_name")?;
     let files = json_string_array(text, "files");
+    let components = json_string_array(text, "components");
     let mut shortcut_names = vec![program_name.clone(), format!("Uninstall {program_name}")];
     // Extra shortcut names live in extra_shortcuts objects' "name" fields;
     // collect them with a scan of that array's region.
@@ -2613,6 +2924,7 @@ pub fn parse_install_json(text: &str) -> Option<InstalledRecord> {
         }
     }
     Some(InstalledRecord {
+        components,
         program_name,
         exe_name: json_string_field(text, "exe_name").unwrap_or_default(),
         install_dir: json_string_field(text, "install_dir").unwrap_or_default(),

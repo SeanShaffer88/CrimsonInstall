@@ -525,9 +525,14 @@ fn embed_windows_resources(
                     let exe = std::path::Path::new(&root)
                         .join("lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-windres.exe");
                     if exe.exists() {
-                        (exe.to_string_lossy().into_owned(), vec!["--target=aarch64-pc-windows-msvc".to_string()])
+                        (
+                            exe.to_string_lossy().into_owned(),
+                            vec!["--target=aarch64-pc-windows-msvc".to_string()],
+                        )
                     } else {
-                        println!("cargo:warning=llvm-windres not found; arm64 resources not embedded");
+                        println!(
+                            "cargo:warning=llvm-windres not found; arm64 resources not embedded"
+                        );
                         return;
                     }
                 }

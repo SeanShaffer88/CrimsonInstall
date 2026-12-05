@@ -15,6 +15,7 @@ pub enum Action {
     Verify,
     Help,
     Version,
+    Update,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +50,10 @@ pub struct Cli {
     /// --keep-data: on uninstall/clean, leave the program's data folders
     /// (data_dirs) and its settings untouched.
     pub keep_data: bool,
+    /// `update --manifest <url>`: HTTPS release manifest to check/download.
+    pub update_manifest: Option<String>,
+    /// `update --check-only`: report, do not download.
+    pub check_only: bool,
 }
 
 impl Default for Cli {
@@ -70,6 +75,8 @@ impl Default for Cli {
             lang: None,
             optional: None,
             keep_data: false,
+            update_manifest: None,
+            check_only: false,
         }
     }
 }
@@ -82,6 +89,8 @@ Usage:\n\
   installer.exe --uninstall          Remove the installed program\n\
   installer.exe --clean              Remove program files, shortcuts, registry and data\n\
   --keep-data             On uninstall/clean, keep the program's data folders\n\
+  --components a,b        Install only these components (default: config defaults)\n\
+  update --manifest <url> [--check-only]   Check/download an update (https only)\n\
   installer.exe --extract --to <dir> Portable mode: unpack the payload only (no registry/shortcuts/uninstaller)\n\
   installer.exe --verify [--dir <path>]  Check an installed program against its install.json (files, registry, shortcuts)\n\
   installer.exe pack|inspect|strip|extract   Packager mode (see docs/AI_PACKAGING.md)\n\
@@ -118,10 +127,31 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "update" => cli.action = Action::Update,
+            "--check-only" => cli.check_only = true,
+            "--manifest" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("--manifest needs a url".to_string());
+                };
+                cli.update_manifest = Some(v.clone());
+            }
             "--install" => cli.action = Action::Install,
             "--uninstall" => cli.action = Action::Uninstall,
             "--clean" => cli.action = Action::Clean,
             "--keep-data" => cli.keep_data = true,
+            "--components" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("--components needs a comma-separated list".to_string());
+                };
+                cli.options.components = Some(
+                    v.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect(),
+                );
+            }
             "--extract" => cli.action = Action::Extract,
             "--verify" => cli.action = Action::Verify,
             "--help" | "-h" | "/?" => cli.action = Action::Help,
@@ -248,6 +278,10 @@ pub fn options_to_args(opts: &InstallOptions) -> Vec<String> {
     );
     if opts.autostart {
         v.push("--autostart".to_string());
+    }
+    if let Some(comps) = &opts.components {
+        v.push("--components".to_string());
+        v.push(comps.join(","));
     }
     if opts.run_in_tray {
         v.push("--tray".to_string());

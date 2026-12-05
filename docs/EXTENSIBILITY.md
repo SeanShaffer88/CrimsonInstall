@@ -1,6 +1,6 @@
 # EXTENSIBILITY.md — design for components/tasks, scripting, and self-update
 
-Status: design proposal (v0.11.0). Nothing here is implemented yet.
+Status: implemented in the v0.12.0 unreleased cycle (components, task phases, update channel). The sandboxed verb DSL (section 3) remains a proposal — tasks currently run payload programs only.
 
 The current core is already close to the right shape: `installer.toml` →
 `InstallerConfig` → `build_install_plan` (pure data) → `perform_install_full`

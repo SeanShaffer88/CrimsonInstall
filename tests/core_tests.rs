@@ -80,6 +80,7 @@ fn args_round_trip_is_lossless() {
         autostart: true,
         run_in_tray: true,
         start_minimized: false,
+        components: None,
     };
     let args = options_to_args(&opts);
     let parsed = parse_args(&args).expect("parse back");
@@ -110,6 +111,7 @@ fn install_json_records_choices() {
     let opts = InstallOptions {
         run_in_tray: true,
         start_minimized: true,
+        components: None,
         ..InstallOptions::default()
     };
     let j = install_json(

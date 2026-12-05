@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+- **Components (`[[component]]`):** optional payload subsets with
+  checkboxes in the Options view and `--components a,b` on the CLI.
+  Component-owned files install only when selected; the selection is
+  recorded in `install.json` (`components[]`), drives uninstall/verify,
+  and survives the elevated relaunch. Globs (`*`/`**`/`?`), `depends`,
+  per-language labels, and validation (unique ids, no double-claimed
+  files) included.
+- **Task phases (`[[task]]`):** `[[post_install]]` generalized to
+  `pre_install` / `post_install` / `pre_uninstall` / `post_uninstall`
+  phases. Pre-install tasks abort the install before anything is
+  written; pre/post-uninstall tasks run around removal.
+- **Opt-in update channel:** `update --manifest <https-url> [--check-only]`
+  fetches a JSON manifest (`version`/`url`/`sha256`) over HTTPS (WinHTTP,
+  http refused), compares versions (downgrades refused), downloads to
+  %TEMP% and verifies SHA-256 before anything is used. Never runs during
+  a normal install; never executes the download automatically.
+
 ## [0.11.0] - 2026-12-05
 
 - **Transactional installs:** any failure after extraction (install.json,

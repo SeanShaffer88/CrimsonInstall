@@ -153,12 +153,17 @@ fn human_size(bytes: u64) -> String {
 
 /// Extra relaunch arguments that carry the language and the optional
 /// post-install choice into the elevated process.
-fn post_install_args(lang: &str, chosen: &[bool]) -> String {
-    format!(
+fn post_install_args(lang: &str, chosen: &[bool], components: &[String]) -> String {
+    let mut s = format!(
         " --lang {} --optional {}",
         lang,
         crimsoninstall::install::post_install_spec(chosen)
-    )
+    );
+    if !components.is_empty() {
+        s.push_str(" --components ");
+        s.push_str(&components.join(","));
+    }
+    s
 }
 
 fn run_cli(cli: &Cli) -> ExitCode {
@@ -173,6 +178,68 @@ fn run_cli(cli: &Cli) -> ExitCode {
         Action::Version => {
             println!("crimsoninstall {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+        Action::Update => {
+            let Some(url) = cli.update_manifest.clone() else {
+                eprintln!("update: --manifest <https url> is required");
+                return ExitCode::FAILURE;
+            };
+            let current = &cfg.version;
+            if cli.check_only {
+                match crimsoninstall::update::fetch_https(&url) {
+                    Ok(body) => {
+                        let text = String::from_utf8_lossy(&body);
+                        match crimsoninstall::update::parse_update_manifest(&text) {
+                            Ok(m) => {
+                                let d = crimsoninstall::update::check_update(current, &m);
+                                if cli.json {
+                                    println!(
+                                        "{{\"decision\": \"{}\", \"latest\": \"{}\"}}",
+                                        format!("{d:?}").to_lowercase(),
+                                        crimsoninstall::json_escape(&m.version)
+                                    );
+                                } else {
+                                    println!("{d:?} — latest {}", m.version);
+                                }
+                                ExitCode::SUCCESS
+                            }
+                            Err(e) => {
+                                eprintln!("update: {e}");
+                                ExitCode::FAILURE
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("update: fetch failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                let dest = std::env::temp_dir();
+                match crimsoninstall::update::fetch_update(
+                    current,
+                    &url,
+                    &dest,
+                    &crimsoninstall::update::fetch_https,
+                ) {
+                    Ok((d, Some(path))) => {
+                        println!(
+                            "downloaded update to {} — run it to upgrade",
+                            path.display()
+                        );
+                        let _ = d;
+                        ExitCode::SUCCESS
+                    }
+                    Ok((d, None)) => {
+                        println!("{d:?}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("update: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
         }
         Action::Install => {
             let lang = initial_lang(&cfg, cli.lang.as_deref());
@@ -205,7 +272,7 @@ fn run_cli(cli: &Cli) -> ExitCode {
                     && !crimsoninstall::win::is_elevated()
                 {
                     let params = crimsoninstall::cli::options_to_param_string(&opts)
-                        + &post_install_args(&lang, &chosen);
+                        + &post_install_args(&lang, &chosen, &[]);
                     if crimsoninstall::win::relaunch_elevated(&params) {
                         return ExitCode::SUCCESS;
                     }
@@ -727,6 +794,8 @@ mod gui {
     const ID_LANG_MENU: i32 = 600;
     const ID_POST_BASE: i32 = 220;
     const ID_POST_LAST: i32 = 224;
+    const ID_COMP_BASE: i32 = 230;
+    const ID_COMP_LAST: i32 = 234;
 
     struct State {
         view1: Vec<HWND>,
@@ -769,6 +838,10 @@ mod gui {
         post_found: Vec<Option<PathBuf>>,
         /// (post_install index, control id) for the steps with a checkbox.
         post_ids: Vec<(usize, i32)>,
+        /// Component checkbox states (index into cfg.components).
+        opt_comp: Vec<bool>,
+        /// (component index, control id) for the components with a checkbox.
+        comp_ids: Vec<(usize, i32)>,
     }
 
     fn tr(st: &State, key: &str) -> &'static str {
@@ -848,6 +921,11 @@ mod gui {
     /// The post_install index behind a checkbox control id.
     fn post_index(st: &State, id: i32) -> Option<usize> {
         st.post_ids.iter().find(|(_, c)| *c == id).map(|(i, _)| *i)
+    }
+
+    /// The component index behind a checkbox control id.
+    fn comp_index(st: &State, id: i32) -> Option<usize> {
+        st.comp_ids.iter().find(|(_, c)| *c == id).map(|(i, _)| *i)
     }
 
     fn w(s: &str) -> Vec<u16> {
@@ -1148,6 +1226,8 @@ mod gui {
             lang: super::initial_lang(&cfg, None),
             opt_post: crimsoninstall::install::post_install_selection(&cfg, None, false)
                 .unwrap_or_default(),
+            opt_comp: cfg.components.iter().map(|c| c.default).collect(),
+            comp_ids: Vec::new(),
             post_found: cfg
                 .post_install
                 .iter()
@@ -1490,6 +1570,29 @@ mod gui {
             st.post_ids.push((i, id));
             rows.push(h);
         }
+        // Component checkboxes share the remaining option rows.
+        for (i, c) in cfg.components.iter().enumerate() {
+            let id = ID_COMP_BASE + st.comp_ids.len() as i32;
+            if rows.len() >= 5 || id > ID_COMP_LAST {
+                continue;
+            }
+            let h = make_control(
+                hwnd,
+                "BUTTON",
+                &c.label_in(&st.lang),
+                BS_OWNERDRAW as u32,
+                40,
+                0,
+                460,
+                28,
+                id,
+                hinst,
+            );
+            set_font(h, body_font);
+            st.view2.push(h);
+            st.comp_ids.push((i, id));
+            rows.push(h);
+        }
         for (k, h) in rows.iter().enumerate() {
             SetWindowPos(
                 *h,
@@ -1825,6 +1928,18 @@ mod gui {
                 autostart: cfg.show_autostart && st.opt_autostart,
                 run_in_tray: cfg.show_tray && st.opt_tray,
                 start_minimized: cfg.show_minimized && st.opt_minimized,
+                components: if cfg.components.is_empty() {
+                    None
+                } else {
+                    Some(
+                        cfg.components
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| st.opt_comp.get(*i).copied().unwrap_or(false))
+                            .map(|(_, c)| c.id.clone())
+                            .collect(),
+                    )
+                },
             },
             dir,
         )
@@ -2065,6 +2180,9 @@ mod gui {
                             ID_POST_BASE..=ID_POST_LAST => post_index(st, id)
                                 .and_then(|i| st.opt_post.get(i).copied())
                                 .unwrap_or(false),
+                            ID_COMP_BASE..=ID_COMP_LAST => comp_index(st, id)
+                                .and_then(|i| st.opt_comp.get(i).copied())
+                                .unwrap_or(false),
                             ID_RADIO_USER => !st.opt_system_scope,
                             ID_RADIO_SYSTEM => st.opt_system_scope,
                             ID_CHK_DESKTOP => st.opt_desktop,
@@ -2200,6 +2318,15 @@ mod gui {
                         InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
                         0
                     }
+                    ID_COMP_BASE..=ID_COMP_LAST => {
+                        if let Some(i) = comp_index(st, id) {
+                            if let Some(v) = st.opt_comp.get_mut(i) {
+                                *v = !*v;
+                            }
+                            InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
+                        }
+                        0
+                    }
                     ID_POST_BASE..=ID_POST_LAST => {
                         if let Some(i) = post_index(st, id) {
                             let found = st.post_found.get(i).map(Option::is_some).unwrap_or(false);
@@ -2312,7 +2439,18 @@ mod gui {
                         // Elevation: system scope relaunches elevated and exits.
                         if opts.scope.needs_elevation() && !win::is_elevated() {
                             let params = cli::options_to_param_string(&opts)
-                                + &super::post_install_args(&st.lang, &st.opt_post);
+                                + &super::post_install_args(
+                                    &st.lang,
+                                    &st.opt_post,
+                                    &cfg.components
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| {
+                                            st.opt_comp.get(*i).copied().unwrap_or(false)
+                                        })
+                                        .map(|(_, c)| c.id.clone())
+                                        .collect::<Vec<_>>(),
+                                );
                             if win::relaunch_elevated(&params) {
                                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                             } else {

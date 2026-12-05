@@ -148,6 +148,12 @@ installers, they might.
   adds a right-click menu entry to a file type. A verb marked
   `default = true` becomes the double-click action. Uninstall
   removes the verbs it added and restores the previous default.
+- **Components (v0.12.0):** `[[component]]` sections in `installer.toml`
+  (id, label, default, `files` globs, `depends`) become checkboxes in the
+  Options view; only selected components' files are installed, and the
+  selection is recorded in `install.json`.
+- **Task phases (v0.12.0):** `[[task]]` sections with
+  `phase = "pre_install" | "post_install" | "pre_uninstall" | "post_uninstall"`.
 - **Elevation:** if the user picks all-users install without admin
   rights, the installer relaunches itself elevated with the chosen
   options passed as command-line arguments.
@@ -233,6 +239,8 @@ Everything the window can do can be done from the command line:
 | `--uninstall` | Remove the installed program |
 | `--clean` | Same as `--uninstall` (also removes data folders) |
 | `--keep-data` | On uninstall/clean, keep the program's data folders |
+| `--components a,b` | Install only these `[[component]]`s (default: config defaults) |
+| `update --manifest <url> [--check-only]` | Check/download an update (HTTPS + SHA-256 only) |
 | `--scope user\|system` | Install scope |
 | `--dir <path>` | Custom install directory |
 | `--desktop` / `--no-desktop` | Desktop shortcut on/off |
