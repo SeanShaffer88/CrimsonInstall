@@ -31,7 +31,7 @@ jobs:
           path: dist/*
 
   build-arm64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
@@ -39,7 +39,6 @@ jobs:
           targets: aarch64-pc-windows-gnullvm
       - name: Install mingw-w64 (aarch64 import libs + windres)
         run: |
-          sudo add-apt-repository -y universe
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-aarch64
       - name: Build (release, arm64 windows)
