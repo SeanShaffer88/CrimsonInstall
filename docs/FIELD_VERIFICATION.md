@@ -206,6 +206,9 @@ for steps 1–2.
 
 ## Run 10 — update channel (either account; v0.12.0+)
 
+(Partially automated: `scripts/field-verify.ps1 -Runs 10 -UpdateManifest
+<https-url>` covers the check-only call and the http-refusal.)
+
 1. Serve a manifest over HTTPS (self-signed is fine with
    `CRIMSON_INSECURE_TLS=1` for the test): `{"version": "99.0",
    "url": "https://<host>/Setup.exe", "sha256": "<sha256 of the file>"}`.
@@ -215,6 +218,30 @@ for steps 1–2.
    SHA-256, prints the path, and does NOT execute it. Corrupt the sha256
    in the manifest → **Expected:** checksum mismatch error, nothing kept.
 4. An `http://` manifest URL → **Expected:** refused before any network I/O.
+
+## Run 11 — reliability features (either account; v0.13.0+)
+
+1. Start an install in the GUI, then try to start a second installer on
+   the same folder. **Expected:** the second one refuses with a lock
+   message (`.crimson-lock` in the install folder while busy).
+2. Watch the progress view during a larger install. **Expected:** an
+   estimated time remaining appears next to the current file.
+3. With Windows high-contrast turned on, open the installer. **Expected:**
+   the window uses the system high-contrast colors.
+4. Tamper with an installed file, then run
+   `--verify --dir <dir> --repair-if-needed`. **Expected:** verify reports
+   the change, repairs it, and re-verifies clean.
+5. Uninstall with `--uninstall --feedback "testing"`. **Expected:** the
+   note appears in the uninstall log.
+6. Force an uninstall to fail midway (e.g. make one payload file
+   undeletable and run the uninstaller elevated enough to reach the
+   registry steps). **Expected:** the command reports failure and the
+   file-association registry entries are back to their pre-uninstall
+   state (compare `HKCU\Software\Classes` before/after).
+
+(Runs 7–9 are automated by `scripts/field-verify.ps1 -Runs 7,8,9` with
+the extra parameters documented in the script header: `-OldInstaller`/
+`-NewInstaller` for Run 7, `-Components` for Run 8.)
 
 ## Results table (fill in per run)
 
@@ -230,6 +257,7 @@ for steps 1–2.
 | | | | 8 — components | | |
 | | | | 9 — task phases + verbs | | |
 | | | | 10 — update channel | | |
+| | | | 11 — reliability features | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.

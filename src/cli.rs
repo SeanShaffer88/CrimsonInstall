@@ -54,6 +54,10 @@ pub struct Cli {
     pub update_manifest: Option<String>,
     /// `update --check-only`: report, do not download.
     pub check_only: bool,
+    /// `--verify --repair-if-needed`: re-extract the payload when verify fails.
+    pub repair_if_needed: bool,
+    /// `--feedback "<text>"`: optional note logged with an uninstall.
+    pub feedback: Option<String>,
 }
 
 impl Default for Cli {
@@ -77,6 +81,8 @@ impl Default for Cli {
             keep_data: false,
             update_manifest: None,
             check_only: false,
+            repair_if_needed: false,
+            feedback: None,
         }
     }
 }
@@ -129,6 +135,14 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         match a {
             "update" => cli.action = Action::Update,
             "--check-only" => cli.check_only = true,
+            "--repair-if-needed" => cli.repair_if_needed = true,
+            "--feedback" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("--feedback needs text".to_string());
+                };
+                cli.feedback = Some(v.clone());
+            }
             "--manifest" => {
                 i += 1;
                 let Some(v) = args.get(i) else {

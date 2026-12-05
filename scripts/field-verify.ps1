@@ -20,6 +20,13 @@
 #       -Program SampleApp -Scope user -Installer dist\CrimsonInstall-v<ver>-x64-Setup.exe
 #   ... -Uninstall   # also run the uninstaller and scan for residue
 #
+# Runs 7-10 of docs/FIELD_VERIFICATION.md can be automated with -Runs:
+#   ... -Runs 7 -OldInstaller v1-Setup.exe -NewInstaller v2-Setup.exe
+#   ... -Runs 8 -Components docs          # installer built from a [[component]] project
+#   ... -Runs 9                           # installer built from a [[task]] project
+#   ... -Runs 10 -UpdateManifest https://host/m.json
+#   ... -Runs 7,8,9,10                    # or 'all'
+#
 # Asset naming and the verify-then-report discipline follow the patterns in
 # SEAN's DevTools library (docs/08-packaging-seanpak.md,
 # docs/09-release-and-verification.md).
@@ -30,8 +37,39 @@ param(
     [string]$InstallDir = '',
     [string]$Installer = '',
     [switch]$Uninstall,
-    [string]$LogFile = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'crimson-verify.log')
+    [string]$LogFile = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'crimson-verify.log'),
+    # --- runs 7-10 automation (docs/FIELD_VERIFICATION.md) ---
+    [string]$Runs = '',
+    [string]$OldInstaller = '',
+    [string]$NewInstaller = '',
+    [int]$KillAfterMs = 500,
+    [string]$Components = '',
+    [string]$UpdateManifest = '',
+    [string]$ScratchDir = ''
 )
+
+function RunEnabled([int]$N) {
+    if ($Runs -eq 'all') { return $true }
+    return ($Runs -split ',') -contains [string]$N
+}
+
+function New-Scratch([string]$Tag) {
+    if ($ScratchDir) {
+        $d = Join-Path $ScratchDir $Tag
+    } else {
+        $d = Join-Path ([System.IO.Path]::GetTempPath()) "crimson-verify-$Tag-$(Get-Random)"
+    }
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+    return $d
+}
+
+function Get-DirHashes([string]$Dir) {
+    $h = @{}
+    Get-ChildItem $Dir -Recurse -File | ForEach-Object {
+        $h[$_.FullName.Substring($Dir.Length).TrimStart('\', '/')] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+    }
+    return $h
+}
 
 $results = New-Object System.Collections.Generic.List[string]
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
@@ -181,6 +219,101 @@ if ($json -and $json.associations) {
                 }
             }
         }
+    }
+}
+
+# --- Runs 7-10 automation (docs/FIELD_VERIFICATION.md) ---------------------
+# Each run does its own scratch install so the main install under test is
+# untouched.
+
+# Run 7 - failed upgrade restores the old version: install v1 into a
+# scratch dir, snapshot file hashes, start the v2 upgrade and kill it
+# mid-run (simulates Cancel/crash during extraction), then require the
+# v1 files back byte-identical and --verify green.
+if (RunEnabled 7) {
+    if (-not $OldInstaller -or -not $NewInstaller) {
+        Check 'run 7 setup' $false 'needs -OldInstaller and -NewInstaller'
+    } elseif (-not (Test-Path $OldInstaller) -or -not (Test-Path $NewInstaller)) {
+        Check 'run 7 setup' $false 'old/new installer exe not found'
+    } else {
+        $scratch = New-Scratch 'run7'
+        $r1 = & $OldInstaller --install --silent --dir $scratch 2>&1
+        Check 'run 7: v1 installs into scratch' ($LASTEXITCODE -eq 0) ($r1 -join ' ')
+        $before = Get-DirHashes $scratch
+        $p = Start-Process $NewInstaller -ArgumentList '--install', '--silent', '--dir', $scratch -PassThru
+        Start-Sleep -Milliseconds $KillAfterMs
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 500
+        $after = Get-DirHashes $scratch
+        $same = $true
+        foreach ($k in $before.Keys) {
+            if ($after[$k] -ne $before[$k]) { $same = $false }
+        }
+        Check 'run 7: failed upgrade restores v1 files byte-identical' $same "$($before.Count) files compared"
+        $vout = & $OldInstaller --verify --dir $scratch --json 2>&1
+        $vparsed = $null
+        try { $vparsed = ($vout -join "`n") | ConvertFrom-Json } catch { }
+        Check 'run 7: --verify passes against the old install' ($null -ne $vparsed -and $vparsed.failed -eq 0) "$($vout -join ' ')"
+        & $OldInstaller --uninstall --silent --dir $scratch | Out-Null
+        Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Run 8 - components: fresh scratch install with an explicit selection;
+# install.json must record exactly those components and --verify must pass.
+if (RunEnabled 8) {
+    if (-not $Installer -or -not (Test-Path $Installer)) {
+        Check 'run 8 setup' $false 'needs -Installer (a build from a [[component]] project)'
+    } elseif (-not $Components) {
+        Check 'run 8: install.json records a components list' ($null -ne $json -and $null -ne $json.components)
+    } else {
+        $scratch = New-Scratch 'run8'
+        $r = & $Installer --install --silent --dir $scratch --components $Components 2>&1
+        Check 'run 8: install with --components succeeds' ($LASTEXITCODE -eq 0) ($r -join ' ')
+        $j8 = $null
+        try { $j8 = Get-Content (Join-Path $scratch 'install.json') -Raw | ConvertFrom-Json } catch { }
+        $want = $Components -split ',' | ForEach-Object { $_.Trim() } | Sort-Object
+        $got = @($j8.components) | Sort-Object
+        Check 'run 8: install.json components match the selection' (($want -join ',') -eq ($got -join ',')) "want [$($want -join ',')] got [$($got -join ',')]"
+        $vout = & $Installer --verify --dir $scratch --json 2>&1
+        $vparsed = $null
+        try { $vparsed = ($vout -join "`n") | ConvertFrom-Json } catch { }
+        Check 'run 8: --verify passes' ($null -ne $vparsed -and $vparsed.failed -eq 0) "$($vout -join ' ')"
+        & $Installer --uninstall --silent --dir $scratch | Out-Null
+        Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Run 9 - task phases and verbs: scratch install with the log copied into
+# the install dir; the log must show pre_install/post_install task lines.
+if (RunEnabled 9) {
+    if (-not $Installer -or -not (Test-Path $Installer)) {
+        Check 'run 9 setup' $false 'needs -Installer (a build from a [[task]] project)'
+    } else {
+        $scratch = New-Scratch 'run9'
+        $r = & $Installer --install --silent --dir $scratch --log-to-install-dir 2>&1
+        Check 'run 9: install succeeds' ($LASTEXITCODE -eq 0) ($r -join ' ')
+        $logPath = Join-Path $scratch 'install.log'
+        $logText = if (Test-Path $logPath) { Get-Content $logPath -Raw } else { '' }
+        Check 'run 9: session log shows task phases' ($logText -match 'pre_install' -and $logText -match 'post_install') $logPath
+        & $Installer --uninstall --silent --dir $scratch | Out-Null
+        Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Run 10 - update channel: --check-only against the supplied HTTPS
+# manifest must run clean, and a plain-http manifest must be refused
+# before any network I/O.
+if (RunEnabled 10) {
+    if (-not $Installer -or -not (Test-Path $Installer)) {
+        Check 'run 10 setup' $false 'needs -Installer'
+    } elseif (-not $UpdateManifest) {
+        Check 'run 10 setup' $false 'needs -UpdateManifest <https-url>'
+    } else {
+        $uout = & $Installer update --manifest $UpdateManifest --check-only 2>&1
+        Check 'run 10: update --check-only runs against HTTPS manifest' ($LASTEXITCODE -eq 0 -and ($uout -join ' ').Length -gt 0) ($uout -join ' ')
+        $hout = & $Installer update --manifest 'http://127.0.0.1/m.json' --check-only 2>&1
+        Check 'run 10: plain-http manifest refused' ($LASTEXITCODE -ne 0) ($hout -join ' ')
     }
 }
 

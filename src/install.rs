@@ -307,6 +307,59 @@ pub fn extract_payload_ctx(
     Ok(written)
 }
 
+/// Install-folder lock: `.crimson-lock` holds the PID of the running
+/// install/uninstall so two of them cannot race on the same target.
+pub const LOCK_NAME: &str = ".crimson-lock";
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        crate::win::process_alive(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+/// Acquire the install lock; errors when another live process holds it.
+pub fn acquire_lock(dir: &Path) -> io::Result<()> {
+    let path = dir.join(LOCK_NAME);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            use io::Write;
+            let _ = f.write_all(std::process::id().to_string().as_bytes());
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let pid: u32 = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+                .unwrap_or(0);
+            if pid != 0 && pid_alive(pid) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "another install/uninstall is running (pid {pid}) in {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            fs::write(&path, std::process::id().to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Release the install lock (best effort).
+pub fn release_lock(dir: &Path) {
+    let _ = fs::remove_file(dir.join(LOCK_NAME));
+}
+
 /// Simple line logger: lines carry no secrets (this installer handles
 /// none) and payload contents are never logged, only names and lengths.
 pub struct InstallLog {
@@ -474,6 +527,7 @@ pub fn perform_install_full(
             }
         }
         fs::create_dir_all(&dir)?;
+        acquire_lock(&dir)?;
         // Pre-install tasks run after the collision/space checks but
         // before anything is written; a failure aborts the install
         // (the post-extraction transaction has nothing to undo yet).
@@ -490,6 +544,7 @@ pub fn perform_install_full(
             None,
         );
         if !pre.is_empty() {
+            release_lock(&dir);
             let _ = fs::remove_dir(&dir);
             return Err(io::Error::other(format!(
                 "pre_install task failed: {}",
@@ -520,7 +575,7 @@ pub fn perform_install_full(
         }
     };
     let mut restore: RestoreLog = Vec::new();
-    let files = extract_payload_ctx(
+    let extracted = extract_payload_ctx(
         payload_blob,
         &dir,
         ctx.dry_run,
@@ -529,7 +584,16 @@ pub fn perform_install_full(
         after_file,
         Some(&skip_unchanged),
         &mut restore,
-    )?;
+    );
+    let files = match extracted {
+        Ok(f) => f,
+        Err(e) => {
+            if !ctx.dry_run {
+                release_lock(&dir);
+            }
+            return Err(e);
+        }
+    };
     for f in &files {
         log.line(&format!("wrote {}", f.display()));
     }
@@ -613,6 +677,7 @@ pub fn perform_install_full(
             // Restore prior file contents (a failed UPGRADE puts the old
             // app back) instead of deleting what this run wrote.
             restore_log(&restore);
+            release_lock(&dir);
             if let Some(s) = &mut store {
                 for (w, existed_before, old) in &snapshots {
                     match (existed_before, old) {
@@ -636,6 +701,9 @@ pub fn perform_install_full(
             platform::rollback_after_files(cfg, &dir, &plan);
             return Err(e);
         }
+    }
+    if !ctx.dry_run {
+        release_lock(&dir);
     }
     log.line("install complete");
     let warnings = long_path_warnings(&plan);
@@ -742,42 +810,46 @@ pub fn perform_uninstall_store(
         .unwrap_or_else(|| "en".to_string());
     let all = vec![true; cfg.post_install.len()];
     if !dry_run {
-        if !plan.associations.is_empty() {
-            let mut fallback_store = platform::registry_store();
-            let store: Option<&mut dyn RegistryStore> = match (registry, &mut fallback_store) {
-                (Some(s), _) => Some(s),
-                (None, Some(b)) => Some(&mut **b),
-                (None, None) => None,
-            };
-            if let Some(s) = store {
-                let lines =
-                    remove_associations(cfg, plan.registry_root, &dir, &plan.associations, s);
-                for l in lines {
-                    log.line(&l);
-                }
-                platform::assoc_changed();
-            }
-        }
-        let pre = run_tasks(
-            cfg,
-            crate::TaskPhase::PreUninstall,
-            &dir,
-            &lang,
-            &all,
-            &process_env,
-            &|p| p.exists(),
-            &mut spawn_program,
-            log,
-            None,
-        );
-        for f in &pre {
-            log.line(f);
-        }
-        platform::before_file_removal(cfg, scope, &dir, &plan);
         if dir.exists() {
-            // Remove everything except a running Uninstall.exe copy,
-            // which the platform layer schedules for deletion on exit.
-            if let Ok(rd) = fs::read_dir(&dir) {
+            acquire_lock(&dir)?;
+        }
+        // The removal steps run as one transaction: every registry
+        // mutation goes through a journal, so if any step fails the
+        // registry is restored to its pre-uninstall state instead of
+        // leaving associations half-removed.
+        let body = |store: Option<&mut dyn RegistryStore>,
+                    log: &mut InstallLog|
+         -> io::Result<()> {
+            if let Some(s) = store {
+                if !plan.associations.is_empty() {
+                    let lines =
+                        remove_associations(cfg, plan.registry_root, &dir, &plan.associations, s);
+                    for l in lines {
+                        log.line(&l);
+                    }
+                    platform::assoc_changed();
+                }
+            }
+            let pre = run_tasks(
+                cfg,
+                crate::TaskPhase::PreUninstall,
+                &dir,
+                &lang,
+                &all,
+                &process_env,
+                &|p| p.exists(),
+                &mut spawn_program,
+                log,
+                None,
+            );
+            for f in &pre {
+                log.line(f);
+            }
+            platform::before_file_removal(cfg, scope, &dir, &plan);
+            if dir.exists() {
+                // Remove everything except a running Uninstall.exe copy,
+                // which the platform layer schedules for deletion on exit.
+                let rd = fs::read_dir(&dir)?;
                 for entry in rd.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
@@ -786,8 +858,26 @@ pub fn perform_uninstall_store(
                         let _ = fs::remove_file(&p);
                     }
                 }
+                let _ = fs::remove_dir(&dir);
             }
-            let _ = fs::remove_dir(&dir);
+            Ok(())
+        };
+        let mut fallback_store = platform::registry_store();
+        let store: Option<&mut dyn RegistryStore> = match (registry, &mut fallback_store) {
+            (Some(s), _) => Some(s),
+            (None, Some(b)) => Some(&mut **b),
+            (None, None) => None,
+        };
+        let result = match store {
+            Some(s) => crate::run_with_registry_rollback(s, |j| body(Some(j), log)),
+            None => body(None, log),
+        };
+        if let Err(e) = result {
+            release_lock(&dir);
+            log.line(&format!(
+                "uninstall failed ({e}); registry changes rolled back"
+            ));
+            return Err(e);
         }
     }
     if !dry_run {
@@ -806,6 +896,9 @@ pub fn perform_uninstall_store(
         for f in &post {
             log.line(f);
         }
+    }
+    if !dry_run {
+        release_lock(&dir);
     }
     log.line("uninstall complete");
     Ok(dir)

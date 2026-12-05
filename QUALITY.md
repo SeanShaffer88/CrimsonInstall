@@ -93,6 +93,14 @@ committed for the gnullvm test run — it was provided purely via environment va
 - Update channel (`update --manifest <https-url> [--check-only]`): Verified (host) for manifest parsing, version decisions, SHA-256 download verification with an injected fetcher; HTTPS-only WinHTTP fetch exercised in field Run 10 (check-only, download+verify, tamper refusal, http refusal).
 - ARM64: compile-gated in CI (`aarch64-pc-windows-msvc`); the release's arm64 exe is best-effort (`continue-on-error`) until a runner image ships the MSVC ARM64 workload — a self-hosted runner with "MSVC v143 C++ ARM64 build tools" makes it green automatically.
 
+## Unreleased delta (post-v0.12.1 work)
+
+- Transactional uninstall (registry journal + restore on failure): Verified (host) — `tests/journal_tests.rs` covers journal set/delete/tree-delete restore, the rollback helper, and an end-to-end uninstall through the journal.
+- Install/uninstall lock file (`.crimson-lock` with PID liveness): Verified (host) — lock acquired/released on all paths incl. error returns; `win::process_alive` for stale-lock detection.
+- `--verify --repair-if-needed`, `--feedback`, GUI progress ETA, high-contrast mode: implemented; host-verified where testable (CLI flags, ETA formatting), GUI bits field-check via Run 11 of `docs/FIELD_VERIFICATION.md`.
+- Runs 7–10 automation in `scripts/field-verify.ps1` (`-Runs` + `-OldInstaller`/`-NewInstaller`/`-Components`/`-UpdateManifest`): written, syntax-balanced; run on a real PC during the next field pass.
+- `RELEASING.md`: release checklist incl. the tag delete+re-push gotcha.
+
 ## Known limitations
 
 - Packager mode (v0.6.0, closed limitations): a packed exe's identity
@@ -122,4 +130,16 @@ committed for the gnullvm test run — it was provided purely via environment va
 - The uninstaller removes the install folder's contents; user data a
   program created elsewhere is the program's own responsibility.
 - Binaries are unsigned, per SEAN's standing rule (no signing unless
-  required).
+  required). The update channel therefore verifies downloads by SHA-256
+  over HTTPS only; signed manifests are not available without a
+  certificate (deferred until SEAN has one).
+- No ARM64 release binary yet: the release workflow's arm64 job is
+  best-effort (`continue-on-error`) until a runner image ships the MSVC
+  ARM64 workload; CI compile-gates `aarch64-pc-windows-msvc` meanwhile.
+- No binary delta patches: upgrades skip byte-identical files but still
+  carry the full payload (deliberate — keeps the bundle format simple).
+- Registry/shortcut removal on uninstall is tracked per association, not
+  per component (deferred — components share the app-level entries).
+- Uninstall is transactional for the registry; files already deleted
+  cannot be undeleted, so a mid-sweep failure restores the registry and
+  reports the error rather than pretending success.

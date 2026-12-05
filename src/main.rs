@@ -166,6 +166,32 @@ fn post_install_args(lang: &str, chosen: &[bool], components: &[String]) -> Stri
     s
 }
 
+/// Is Windows high-contrast mode on?
+#[cfg(windows)]
+fn high_contrast() -> bool {
+    use windows_sys::Win32::UI::Accessibility::HIGHCONTRASTW as HIGHCONTRAST;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
+    unsafe {
+        let mut hc: HIGHCONTRAST = std::mem::zeroed();
+        hc.cbSize = std::mem::size_of::<HIGHCONTRAST>() as u32;
+        if SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            0,
+            &mut hc as *mut HIGHCONTRAST as *mut _,
+            0,
+        ) == 0
+        {
+            return false;
+        }
+        hc.dwFlags & 0x1 != 0 // HCF_HIGHCONTRASTON
+    }
+}
+
+#[cfg(not(windows))]
+fn high_contrast() -> bool {
+    false
+}
+
 fn run_cli(cli: &Cli) -> ExitCode {
     let cfg = config::active().cfg.clone();
     let (local, pf) = base_dirs();
@@ -452,6 +478,10 @@ fn run_cli(cli: &Cli) -> ExitCode {
         }
         Action::Uninstall | Action::Clean => {
             let mut opts2 = opts.clone();
+            if let Some(fb) = &cli.feedback {
+                let mut flog = crimsoninstall::install::InstallLog::new(cli.log_path.clone());
+                flog.line(&format!("uninstall feedback: {fb}"));
+            }
             if let Some(dir) = self_install_dir() {
                 opts2.custom_dir = Some(dir);
             }
@@ -617,6 +647,53 @@ fn run_cli(cli: &Cli) -> ExitCode {
                     report.passed, report.failed, report.skipped
                 );
             }
+            if report.failed > 0 && cli.repair_if_needed && !cli.dry_run {
+                println!("repairing {} (re-extracting payload)", dir.display());
+                let mut log = crimsoninstall::install::InstallLog::new(cli.log_path.clone());
+                let mut repair_opts = opts.clone();
+                repair_opts.custom_dir = Some(dir.clone());
+                let res = crimsoninstall::install::perform_install_full(
+                    &cfg,
+                    &repair_opts,
+                    &config::active().payload,
+                    &local,
+                    &pf,
+                    &std::env::current_exe()
+                        .unwrap_or_else(|_| PathBuf::from("crimsoninstall.exe")),
+                    crimsoninstall::install::InstallCtx {
+                        dry_run: false,
+                        force: true,
+                        repair: true,
+                        ..Default::default()
+                    },
+                    &mut log,
+                );
+                match res {
+                    Ok(_) => {
+                        let report2 = crimsoninstall::verify::verify_install(
+                            &dir,
+                            &cfg,
+                            entries.as_deref(),
+                            registry.as_deref(),
+                            desktop.as_deref(),
+                            start_menu.as_deref(),
+                        );
+                        println!(
+                            "after repair: {} passed, {} failed",
+                            report2.passed, report2.failed
+                        );
+                        return if report2.failed > 0 {
+                            ExitCode::FAILURE
+                        } else {
+                            ExitCode::SUCCESS
+                        };
+                    }
+                    Err(e) => {
+                        eprintln!("repair failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if report.failed > 0 {
                 ExitCode::FAILURE
             } else {
@@ -726,9 +803,9 @@ mod gui {
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
-        FrameRect, InvalidateRect, LineTo, MoveToEx, Rectangle, SelectObject, SetBkColor,
-        SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-        HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
+        FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, Rectangle,
+        SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
@@ -812,6 +889,8 @@ mod gui {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_slot:
             std::sync::Arc<std::sync::Mutex<Option<crimsoninstall::install::ProgressInfo>>>,
+        /// When the current install started (for the progress ETA).
+        install_started: Option<std::time::Instant>,
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
         // Check/radio state lives here, not in the controls. The
@@ -1212,6 +1291,7 @@ mod gui {
             install_dir: PathBuf::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            install_started: None,
             pending_opts: None,
             log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
             // Checkbox defaults come from installer.toml `default_*`
@@ -2075,6 +2155,15 @@ mod gui {
                 0
             }
             WM_CTLCOLORSTATIC => {
+                if high_contrast() {
+                    // Follow the system high-contrast palette instead of
+                    // forcing white-on-charcoal.
+                    let hdc = wparam as *mut c_void as *mut _;
+                    SetBkMode(hdc, 2); // OPAQUE
+                    SetBkColor(hdc, GetSysColor(15)); // COLOR_WINDOW
+                    SetTextColor(hdc, GetSysColor(8)); // COLOR_WINDOWTEXT
+                    return GetSysColorBrush(15) as LRESULT;
+                }
                 // The HDC is wparam; lparam is the control HWND. v0.1.0
                 // passed lparam to SetBkMode/SetTextColor, so those calls
                 // silently failed on an invalid DC and every label painted
@@ -2090,6 +2179,13 @@ mod gui {
                 st.bg_brush as LRESULT
             }
             WM_CTLCOLORBTN => {
+                if high_contrast() {
+                    let hdc = wparam as *mut c_void as *mut _;
+                    SetBkMode(hdc, 2); // OPAQUE
+                    SetBkColor(hdc, GetSysColor(15));
+                    SetTextColor(hdc, GetSysColor(8));
+                    return GetSysColorBrush(15) as LRESULT;
+                }
                 // Kept correct for any non-owner-draw button; the check /
                 // radio / push buttons are owner-drawn (see WM_DRAWITEM)
                 // because themed comctl32 v6 button-family controls paint
@@ -2105,6 +2201,13 @@ mod gui {
                 st.bg_brush as LRESULT
             }
             WM_CTLCOLOREDIT => {
+                if high_contrast() {
+                    let hdc = wparam as *mut c_void as *mut _;
+                    SetBkMode(hdc, 2); // OPAQUE
+                    SetBkColor(hdc, GetSysColor(15));
+                    SetTextColor(hdc, GetSysColor(8));
+                    return GetSysColorBrush(15) as LRESULT;
+                }
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
                 if ptr.is_null() {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -2408,6 +2511,7 @@ mod gui {
                     }
                     ID_INSTALL => {
                         let (opts, dir) = collect_options(hwnd, st);
+                        st.install_started = Some(std::time::Instant::now());
                         let cfg = config::active().cfg.clone();
                         // Minimum Windows build gate.
                         if cfg.min_windows_build > 0 {
@@ -2588,7 +2692,20 @@ mod gui {
                                     &info.percent().to_string(),
                                 ],
                             );
-                            set_text(GetDlgItem(hwnd, ID_DETAIL), &text);
+                            let eta = st.install_started.map(|t0| {
+                                let el = t0.elapsed().as_secs_f64();
+                                if info.bytes_done > 0 && info.bytes_total > 0 && el > 0.0 {
+                                    let total =
+                                        el * info.bytes_total as f64 / info.bytes_done as f64;
+                                    format!("  ~{}s", (total - el).max(0.0).round() as u64)
+                                } else {
+                                    String::new()
+                                }
+                            });
+                            set_text(
+                                GetDlgItem(hwnd, ID_DETAIL),
+                                &format!("{text}{}", eta.unwrap_or_default()),
+                            );
                         }
                     }
                 }

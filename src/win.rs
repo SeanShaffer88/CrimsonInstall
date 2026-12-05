@@ -17,9 +17,10 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
-    KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
@@ -516,6 +517,191 @@ pub fn delete_registry_tree(root: &str, key: &str) -> std::io::Result<()> {
     }
 }
 
+/// Read a value with its type: REG_SZ/REG_EXPAND_SZ -> Sz, REG_DWORD ->
+/// Dword; absent or any other type -> None.
+pub fn get_registry_value(root: &str, key: &str, name: &str) -> Option<crate::RegValue> {
+    unsafe {
+        let key_w = wide(key);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = RegOpenKeyExW(root_key(root), key_w.as_ptr(), 0, KEY_READ, &mut hkey);
+        if st != 0 {
+            return None;
+        }
+        let name_w = wide(name);
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let st = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut len,
+        );
+        if st != 0 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let mut len2 = len;
+        let st = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len2,
+        );
+        RegCloseKey(hkey);
+        if st != 0 {
+            return None;
+        }
+        match ty {
+            REG_SZ | REG_EXPAND_SZ => {
+                let n = ((len2 as usize) / 2).min(buf.len() / 2);
+                let u16s: Vec<u16> = buf[..n * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Some(crate::RegValue::Sz(
+                    String::from_utf16_lossy(&u16s)
+                        .trim_end_matches('\0')
+                        .to_string(),
+                ))
+            }
+            REG_DWORD if buf.len() >= 4 => Some(crate::RegValue::Dword(u32::from_le_bytes([
+                buf[0], buf[1], buf[2], buf[3],
+            ]))),
+            _ => None,
+        }
+    }
+}
+
+/// Recursively snapshot a key's subtree (subkey paths + values) so a
+/// `delete_tree` can be journaled and rolled back. `None` when the key
+/// cannot be opened.
+pub fn snapshot_registry_tree(root: &str, key: &str) -> Option<crate::TreeSnapshot> {
+    fn read_sz(data: &[u8]) -> crate::RegValue {
+        let n = data.len() / 2;
+        let u16s: Vec<u16> = data[..n * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        crate::RegValue::Sz(
+            String::from_utf16_lossy(&u16s)
+                .trim_end_matches('\0')
+                .to_string(),
+        )
+    }
+    fn rec(hkey: HKEY, rel: &str, out: &mut crate::TreeSnapshot) {
+        unsafe {
+            out.keys.push(rel.to_string());
+            let mut idx: u32 = 0;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let mut ty: u32 = 0;
+                let mut data_len: u32 = 0;
+                let st = RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut ty,
+                    std::ptr::null_mut(),
+                    &mut data_len,
+                );
+                if st != 0 {
+                    break;
+                }
+                let name =
+                    String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+                let mut data = vec![0u8; data_len as usize];
+                let mut data_len2 = data_len;
+                let mut ty2: u32 = 0;
+                let mut name_len2 = name_buf.len() as u32;
+                let st2 = RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len2,
+                    std::ptr::null(),
+                    &mut ty2,
+                    data.as_mut_ptr(),
+                    &mut data_len2,
+                );
+                idx += 1;
+                if st2 != 0 {
+                    continue;
+                }
+                let val = match ty2 {
+                    REG_SZ | REG_EXPAND_SZ => {
+                        read_sz(&data[..(data_len2 as usize).min(data.len())])
+                    }
+                    REG_DWORD if data.len() >= 4 => crate::RegValue::Dword(u32::from_le_bytes([
+                        data[0], data[1], data[2], data[3],
+                    ])),
+                    _ => continue,
+                };
+                out.values.push((rel.to_string(), name, val));
+            }
+            let mut kidx: u32 = 0;
+            loop {
+                let mut sub_buf = [0u16; 256];
+                let mut sub_len = sub_buf.len() as u32;
+                let st = RegEnumKeyExW(
+                    hkey,
+                    kidx,
+                    sub_buf.as_mut_ptr(),
+                    &mut sub_len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if st != 0 {
+                    break;
+                }
+                kidx += 1;
+                let sub =
+                    String::from_utf16_lossy(&sub_buf[..(sub_len as usize).min(sub_buf.len())]);
+                let rel_sub = if rel.is_empty() {
+                    sub.clone()
+                } else {
+                    format!("{rel}\\{sub}")
+                };
+                let sub_w = wide(&sub);
+                let mut sub_hkey: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(hkey, sub_w.as_ptr(), 0, KEY_READ, &mut sub_hkey) == 0 {
+                    rec(sub_hkey, &rel_sub, out);
+                    RegCloseKey(sub_hkey);
+                }
+            }
+        }
+    }
+    unsafe {
+        let key_w = wide(key);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = RegOpenKeyExW(root_key(root), key_w.as_ptr(), 0, KEY_READ, &mut hkey);
+        if st != 0 {
+            return None;
+        }
+        let mut snap = crate::TreeSnapshot {
+            existed: true,
+            keys: Vec::new(),
+            values: Vec::new(),
+        };
+        rec(hkey, "", &mut snap);
+        RegCloseKey(hkey);
+        Some(snap)
+    }
+}
+
 /// Tell Explorer the association landscape changed, so Open With /
 /// icons refresh without a restart (SHCNE_ASSOCCHANGED).
 pub fn assoc_changed() {
@@ -533,6 +719,16 @@ pub struct WinRegistry;
 impl crate::RegistryStore for WinRegistry {
     fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String> {
         get_registry_sz(root, key, name)
+    }
+    fn get_value(&self, root: &str, key: &str, name: &str) -> Option<crate::RegValue> {
+        get_registry_value(root, key, name)
+    }
+    fn snapshot_tree(&self, root: &str, key: &str) -> crate::TreeSnapshot {
+        snapshot_registry_tree(root, key).unwrap_or_else(|| crate::TreeSnapshot {
+            existed: registry_key_exists(root, key),
+            keys: Vec::new(),
+            values: Vec::new(),
+        })
     }
     fn key_exists(&self, root: &str, key: &str) -> bool {
         registry_key_exists(root, key)
@@ -742,4 +938,22 @@ pub fn close_processes(pids: &[u32], wait_ms: u32) -> Vec<u32> {
         }
     }
     left
+}
+
+/// Is `pid` a live process?
+pub fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        ok != 0 && code == 259 // STILL_ACTIVE
+    }
 }

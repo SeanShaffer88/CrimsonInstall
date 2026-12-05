@@ -1770,11 +1770,157 @@ pub struct RegistryWrite {
 pub trait RegistryStore {
     /// Current REG_SZ value, or `None` when the value/key is absent.
     fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String>;
+    /// Current value with its type, or `None` when absent. Default reads
+    /// SZ only; stores that model more types override this.
+    fn get_value(&self, root: &str, key: &str, name: &str) -> Option<RegValue> {
+        self.get_sz(root, key, name).map(RegValue::Sz)
+    }
     fn key_exists(&self, root: &str, key: &str) -> bool;
     fn set_value(&mut self, root: &str, key: &str, name: &str, value: &RegValue);
     fn delete_value(&mut self, root: &str, key: &str, name: &str);
     /// Delete a key and everything under it.
     fn delete_tree(&mut self, root: &str, key: &str);
+    /// Everything under `key` (inclusive), for journaling deletes so a
+    /// failed operation can be rolled back. Default: the key-existence
+    /// flag only (stores that can enumerate override this).
+    fn snapshot_tree(&self, root: &str, key: &str) -> TreeSnapshot {
+        TreeSnapshot {
+            existed: self.key_exists(root, key),
+            keys: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+/// A point-in-time copy of a registry key's subtree, used to journal
+/// `delete_tree` calls. `keys` lists existing subkey paths relative to the
+/// snapshotted key ("" is the key itself); empty subkeys are informational
+/// and are not recreated on restore. `values` lists every value as
+/// (relative subkey, value name, value).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeSnapshot {
+    pub existed: bool,
+    pub keys: Vec<String>,
+    pub values: Vec<(String, String, RegValue)>,
+}
+
+/// A [`RegistryStore`] wrapper that records the inverse of every mutation,
+/// so a failed operation can be rolled back with
+/// [`RegistryJournal::restore`]. Used by the transactional uninstall: if
+/// anything fails after registry changes began, `restore()` puts the
+/// registry back exactly as it was.
+pub struct RegistryJournal<'a> {
+    inner: &'a mut dyn RegistryStore,
+    log: Vec<JournalEntry>,
+}
+
+enum JournalEntry {
+    Write {
+        root: String,
+        key: String,
+        name: String,
+        old: Option<RegValue>,
+    },
+    Tree {
+        root: String,
+        key: String,
+        snap: TreeSnapshot,
+    },
+}
+
+impl<'a> RegistryJournal<'a> {
+    pub fn new(inner: &'a mut dyn RegistryStore) -> Self {
+        Self {
+            inner,
+            log: Vec::new(),
+        }
+    }
+    /// Replay the inverse of every recorded mutation, newest first.
+    pub fn restore(&mut self) {
+        for e in self.log.drain(..).rev() {
+            match e {
+                JournalEntry::Write {
+                    root,
+                    key,
+                    name,
+                    old,
+                } => match old {
+                    Some(v) => self.inner.set_value(&root, &key, &name, &v),
+                    None => self.inner.delete_value(&root, &key, &name),
+                },
+                JournalEntry::Tree { root, key, snap } => {
+                    self.inner.delete_tree(&root, &key);
+                    for (sub, name, val) in &snap.values {
+                        let k = if sub.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{key}\\{sub}")
+                        };
+                        self.inner.set_value(&root, &k, name, val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RegistryStore for RegistryJournal<'_> {
+    fn get_sz(&self, root: &str, key: &str, name: &str) -> Option<String> {
+        self.inner.get_sz(root, key, name)
+    }
+    fn get_value(&self, root: &str, key: &str, name: &str) -> Option<RegValue> {
+        self.inner.get_value(root, key, name)
+    }
+    fn key_exists(&self, root: &str, key: &str) -> bool {
+        self.inner.key_exists(root, key)
+    }
+    fn snapshot_tree(&self, root: &str, key: &str) -> TreeSnapshot {
+        self.inner.snapshot_tree(root, key)
+    }
+    fn set_value(&mut self, root: &str, key: &str, name: &str, value: &RegValue) {
+        let old = self.inner.get_value(root, key, name);
+        self.log.push(JournalEntry::Write {
+            root: root.to_string(),
+            key: key.to_string(),
+            name: name.to_string(),
+            old,
+        });
+        self.inner.set_value(root, key, name, value);
+    }
+    fn delete_value(&mut self, root: &str, key: &str, name: &str) {
+        let old = self.inner.get_value(root, key, name);
+        self.log.push(JournalEntry::Write {
+            root: root.to_string(),
+            key: key.to_string(),
+            name: name.to_string(),
+            old,
+        });
+        self.inner.delete_value(root, key, name);
+    }
+    fn delete_tree(&mut self, root: &str, key: &str) {
+        let snap = self.inner.snapshot_tree(root, key);
+        self.log.push(JournalEntry::Tree {
+            root: root.to_string(),
+            key: key.to_string(),
+            snap,
+        });
+        self.inner.delete_tree(root, key);
+    }
+}
+
+/// Run `steps` against `store` inside a [`RegistryJournal`]; on error the
+/// registry is restored to its prior state and the error returned. This is
+/// the transactional core of uninstall (and is unit-tested directly).
+pub fn run_with_registry_rollback(
+    store: &mut dyn RegistryStore,
+    steps: impl FnOnce(&mut dyn RegistryStore) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut journal = RegistryJournal::new(store);
+    let r = steps(&mut journal);
+    if r.is_err() {
+        journal.restore();
+    }
+    r
 }
 
 /// In-memory [`RegistryStore`] — the host model the tests drive.
@@ -1840,6 +1986,44 @@ impl RegistryStore for MemoryRegistry {
             .retain(|(r, k)| !(r == root && (k == key || k.starts_with(&prefix))));
         self.values
             .retain(|(r, k, _), _| !(r == root && (k == key || k.starts_with(&prefix))));
+    }
+    fn get_value(&self, root: &str, key: &str, name: &str) -> Option<RegValue> {
+        self.values
+            .get(&(root.to_string(), key.to_string(), name.to_string()))
+            .cloned()
+    }
+    fn snapshot_tree(&self, root: &str, key: &str) -> TreeSnapshot {
+        let prefix = format!("{key}\\");
+        let keys = self
+            .keys
+            .iter()
+            .filter(|(r, k)| r == root && (k == key || k.starts_with(&prefix)))
+            .map(|(_, k)| {
+                if k == key {
+                    String::new()
+                } else {
+                    k.strip_prefix(&prefix).unwrap_or(k).to_string()
+                }
+            })
+            .collect();
+        let values = self
+            .values
+            .iter()
+            .filter(|((r, k, _), _)| r == root && (k == key || k.starts_with(&prefix)))
+            .map(|((_, k, n), v)| {
+                let sub = if k == key {
+                    String::new()
+                } else {
+                    k.strip_prefix(&prefix).unwrap_or(k).to_string()
+                };
+                (sub, n.clone(), v.clone())
+            })
+            .collect();
+        TreeSnapshot {
+            existed: self.key_exists(root, key),
+            keys,
+            values,
+        }
     }
 }
 

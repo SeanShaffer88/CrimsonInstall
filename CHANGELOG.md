@@ -5,6 +5,31 @@ Newest first.
 
 ## [Unreleased]
 
+- **Uninstall is now all-or-nothing for the registry.** If an uninstall
+  fails partway through, the registry entries it had already removed
+  (file associations, context menus) are put back exactly as they were,
+  instead of leaving a half-removed state behind.
+- **One installer at a time.** While an install or uninstall is running,
+  a lock file in the install folder blocks a second copy from starting
+  on the same folder, so two installers can no longer trip over each
+  other.
+- **Smarter `--verify`.** `--verify --repair-if-needed` now checks the
+  installed files and, only if something is missing or changed, puts the
+  correct files back automatically — one command to check *and* fix.
+- **Uninstall feedback.** `--uninstall --feedback "<text>"` writes your
+  note into the uninstall log (for example why the program was removed).
+- **High-contrast mode.** When Windows high-contrast is on, the
+  installer window follows it and uses the system colors, so text stays
+  readable.
+- **Progress shows an estimated time remaining** next to the file being
+  installed.
+- **Not in this release:** an ARM64 installer binary (needs a build
+  runner with the MSVC ARM64 workload — the release workflow already
+  tries, best-effort), binary delta patches and per-component registry
+  tracking (deliberately deferred to keep the format simple), and signed
+  update manifests (no certificate available; the update channel stays
+  SHA-256-verified over HTTPS).
+
 ## [0.12.1] - 2026-12-05
 
 - **Fixed: a write error during extraction now also restores the old
