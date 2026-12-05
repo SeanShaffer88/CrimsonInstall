@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-05
+
 - **`close_running`**: copies of the program running from the install
   folder are closed before installing over it or uninstalling it (the
   window asks first; WM_CLOSE, then ended after 5 seconds).
