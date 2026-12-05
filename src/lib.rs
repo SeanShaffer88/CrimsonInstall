@@ -350,6 +350,17 @@ pub struct InstallerConfig {
     pub localized: BTreeMap<(String, String), String>,
     /// Commands run after a successful install (`[[post_install]]`).
     pub post_install: Vec<PostInstall>,
+    // v0.10.0 additions.
+    /// Close copies of the program running from the install folder
+    /// before installing over it or uninstalling it.
+    pub close_running: bool,
+    /// `;`-separated folders (`%VAR%` expanded) holding the program's own
+    /// data (settings, caches, downloads). `--clean` removes them; the
+    /// interactive uninstall offers to.
+    pub data_dirs: String,
+    /// `;`-separated files (`%VAR%` expanded) the program creates outside
+    /// its folder, e.g. its own shortcuts; removed on every uninstall.
+    pub uninstall_remove: String,
 }
 
 /// One `[[post_install]]` step: a program from the payload run after the
@@ -431,6 +442,59 @@ impl PostInstall {
         }
         None
     }
+}
+
+impl InstallerConfig {
+    /// `data_dirs` expanded to absolute paths. Entries that do not expand
+    /// to an absolute path (an unknown `%VAR%`, a relative path) are
+    /// dropped, so a typo can never point a delete at the working folder.
+    pub fn data_dir_paths(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        safe_paths(&self.data_dirs, env)
+    }
+
+    /// `uninstall_remove` expanded, with the same safety filter.
+    pub fn uninstall_remove_paths(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        safe_paths(&self.uninstall_remove, env)
+    }
+}
+
+/// `;`-separated, `%VAR%`-expanded absolute paths below a drive root;
+/// anything else is dropped so a typo can never target the wrong place.
+fn safe_paths(list: &str, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    list.split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| expand_env_vars(d, env))
+        .filter(|s| {
+            // Text checks, so the rule is the same on every host: an
+            // absolute Windows path at least two folders below the root.
+            let depth = s.split(['/', '\\']).filter(|c| !c.is_empty()).count();
+            !s.contains('%') && is_absolute_windows_path(s) && depth >= 3
+        })
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `C:\...` or `\\server\...` (checked as text so it holds on any host).
+fn is_absolute_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\")
+}
+
+/// True when `path` is `dir` or inside it (case-insensitive, `/` and
+/// `\` treated alike) — used to find copies of the program running
+/// from the install folder.
+pub fn path_is_inside(dir: &Path, path: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    let d = norm(dir);
+    let p = norm(path);
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
 }
 
 /// Expand `%NAME%` references; unknown names are left as written.
@@ -527,6 +591,9 @@ impl Default for InstallerConfig {
             languages: Vec::new(),
             localized: BTreeMap::new(),
             post_install: Vec::new(),
+            close_running: false,
+            data_dirs: String::new(),
+            uninstall_remove: String::new(),
         }
     }
 }
@@ -875,6 +942,15 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
         }
         cfg.context_verbs.push(verb);
     }
+    if let Some(b) = parse_bool("close_running")? {
+        cfg.close_running = b;
+    }
+    if let Some(v) = get("data_dirs") {
+        cfg.data_dirs = v.clone();
+    }
+    if let Some(v) = get("uninstall_remove") {
+        cfg.uninstall_remove = v.clone();
+    }
     if let Some(v) = get("languages") {
         for code in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {
             let Some(norm) = i18n::normalize(code) else {
@@ -1182,7 +1258,7 @@ fn unpack_archive_v2(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ArchiveError
 
 // ---------------------------------------------------------------- json
 
-pub(crate) fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -1246,6 +1322,19 @@ pub fn install_json(
     files: &[String],
     associations: &[AssociationRecord],
 ) -> String {
+    install_json_lang(cfg, opts, dir, files, associations, None)
+}
+
+/// [`install_json`] plus the installer language (v0.10.0), which the
+/// uninstaller uses for its prompts.
+pub fn install_json_lang(
+    cfg: &InstallerConfig,
+    opts: &install::InstallOptions,
+    dir: &Path,
+    files: &[String],
+    associations: &[AssociationRecord],
+    language: Option<&str>,
+) -> String {
     let files_json: Vec<String> = files
         .iter()
         .map(|f| format!("\"{}\"", json_escape(f)))
@@ -1265,8 +1354,9 @@ pub fn install_json(
         .collect();
     let assocs_json: Vec<String> = associations.iter().map(association_record_json).collect();
     format!(
-        "{{\n  \"program_name\": \"{}\",\n  \"version\": \"{}\",\n  \"installer_version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
+        "{{\n  \"program_name\": \"{}\",\n  \"language\": \"{}\",\n  \"version\": \"{}\",\n  \"installer_version\": \"{}\",\n  \"publisher\": \"{}\",\n  \"exe_name\": \"{}\",\n  \"scope\": \"{}\",\n  \"install_dir\": \"{}\",\n  \"desktop_shortcut\": {},\n  \"start_menu_shortcut\": {},\n  \"autostart\": {},\n  \"run_in_tray\": {},\n  \"start_minimized_to_tray\": {},\n  \"files\": [{}],\n  \"extra_shortcuts\": [{}],\n  \"associations\": [{}]\n}}\n",
         json_escape(&cfg.program_name),
+        json_escape(language.unwrap_or("")),
         json_escape(&cfg.version),
         json_escape(env!("CARGO_PKG_VERSION")),
         json_escape(&cfg.publisher),
@@ -2038,6 +2128,13 @@ pub fn build_install_plan(
                 dir.join("Uninstall.exe").to_string_lossy()
             ),
         ),
+        sz(
+            "QuietUninstallString",
+            format!(
+                "\"{}\" --uninstall --silent",
+                dir.join("Uninstall.exe").to_string_lossy()
+            ),
+        ),
         RegistryWrite {
             root,
             key: key.clone(),
@@ -2279,6 +2376,8 @@ pub struct InstalledRecord {
     pub version: Option<String>,
     /// `user` or `system`, as written to install.json.
     pub scope: String,
+    /// Installer language at install time (v0.10.0+; `None` before).
+    pub language: Option<String>,
 }
 
 /// A string-or-null field of one of our JSON objects.
@@ -2525,6 +2624,7 @@ pub fn parse_install_json(text: &str) -> Option<InstalledRecord> {
         start_menu_shortcut: json_bool_field(text, "start_menu_shortcut"),
         version: json_string_field(text, "version").filter(|v| !v.is_empty()),
         scope: json_string_field(text, "scope").unwrap_or_default(),
+        language: json_string_field(text, "language").filter(|v| !v.is_empty()),
     })
 }
 

@@ -3,9 +3,10 @@
 
 use crate::{
     build_install_plan, build_uninstall_plan, capture_association_records, classify_target,
-    compare_versions, install_json, long_path_warnings, parse_install_json, remove_associations,
-    space_ok, synth_association_records, unpack_archive, AssociationRecord, InstallPlan,
-    InstalledRecord, InstallerConfig, RegistryStore, Scope, TargetState, UninstallPlan,
+    compare_versions, install_json_lang, long_path_warnings, parse_install_json,
+    remove_associations, space_ok, synth_association_records, unpack_archive, AssociationRecord,
+    InstallPlan, InstalledRecord, InstallerConfig, RegistryStore, Scope, TargetState,
+    UninstallPlan,
 };
 use std::fs;
 use std::io;
@@ -120,6 +121,8 @@ pub struct InstallCtx<'a> {
     /// `None` = the platform default (the real registry on Windows,
     /// no registry on other hosts).
     pub registry: Option<&'a mut dyn RegistryStore>,
+    /// Installer language recorded in install.json (v0.10.0).
+    pub language: Option<String>,
 }
 
 pub const ERR_CANCELLED: &str = "installation cancelled";
@@ -389,7 +392,14 @@ pub fn perform_install_full(
         let rel_files: Vec<String> = plan.files.iter().map(|f| f.rel.clone()).collect();
         fs::write(
             dir.join("install.json"),
-            install_json(cfg, opts, &dir, &rel_files, &assoc_records),
+            install_json_lang(
+                cfg,
+                opts,
+                &dir,
+                &rel_files,
+                &assoc_records,
+                ctx.language.as_deref(),
+            ),
         )?;
         // The uninstaller is this same binary, copied in as
         // Uninstall.exe. A PACKED installer copies only its stub
@@ -834,4 +844,41 @@ pub fn spawn_program(exe: &Path, args: &str, wait: bool) -> io::Result<i32> {
 /// Environment lookup for [`run_post_install`] / detection.
 pub fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+// ------------------------------------------------------- program data
+
+/// Total size of the files under `dirs` that exist (for the uninstall
+/// prompt).
+pub fn data_size(dirs: &[PathBuf]) -> u64 {
+    fn walk(p: &Path) -> u64 {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => fs::read_dir(p)
+                .map(|rd| rd.flatten().map(|e| walk(&e.path())).sum())
+                .unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    dirs.iter().map(|d| walk(d)).sum()
+}
+
+/// Delete the program's data folders (`data_dirs`). Missing folders are
+/// fine; a folder that cannot be removed is logged and returned.
+pub fn remove_data_dirs(dirs: &[PathBuf], log: &mut InstallLog) -> Vec<String> {
+    let mut failures = Vec::new();
+    for d in dirs {
+        if !d.exists() {
+            continue;
+        }
+        match fs::remove_dir_all(d) {
+            Ok(()) => log.line(&format!("removed data folder {}", d.display())),
+            Err(e) => {
+                let m = format!("could not remove data folder {}: {e}", d.display());
+                log.line(&m);
+                failures.push(m);
+            }
+        }
+    }
+    failures
 }

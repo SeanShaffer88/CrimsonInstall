@@ -179,6 +179,18 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
         toml_string(&cfg.failure_message),
         toml_string(cfg.compression.as_str()),
     );
+    if cfg.close_running {
+        s.push_str("close_running = true\n");
+    }
+    if !cfg.data_dirs.is_empty() {
+        s.push_str(&format!("data_dirs = {}\n", toml_string(&cfg.data_dirs)));
+    }
+    if !cfg.uninstall_remove.is_empty() {
+        s.push_str(&format!(
+            "uninstall_remove = {}\n",
+            toml_string(&cfg.uninstall_remove)
+        ));
+    }
     if !cfg.languages.is_empty() {
         s.push_str(&format!(
             "languages = {}

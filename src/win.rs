@@ -638,3 +638,108 @@ pub fn set_clipboard_text(text: &str) -> bool {
 pub fn pcw(s: &[u16]) -> PCWSTR {
     s.as_ptr()
 }
+
+/// Ids of the processes (other than this one) whose executable lives in
+/// `dir` — copies of the program that would block replacing its files.
+pub fn processes_in_dir(dir: &Path) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut out = Vec::new();
+    unsafe {
+        let me = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let pid = e.th32ProcessID;
+            if pid != me && pid != 0 {
+                if let Some(image) = process_image(pid) {
+                    if crate::path_is_inside(dir, &image) {
+                        out.push(pid);
+                    }
+                }
+            }
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
+    }
+}
+
+/// Ask each process to close (WM_CLOSE to its top-level windows), wait
+/// up to `wait_ms` in total, then end any still running. Returns the ids
+/// that could not be stopped.
+pub fn close_processes(pids: &[u32], wait_ms: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    unsafe extern "system" fn post_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let pids = &*(lparam as *const Vec<u32>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pids.contains(&pid) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        1
+    }
+
+    let list: Vec<u32> = pids.to_vec();
+    let mut left = Vec::new();
+    unsafe {
+        EnumWindows(Some(post_close), &list as *const Vec<u32> as LPARAM);
+        let start = std::time::Instant::now();
+        for &pid in &list {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                continue; // already gone (or not ours to stop)
+            }
+            let spent = start.elapsed().as_millis() as u32;
+            let mut gone = WaitForSingleObject(h, wait_ms.saturating_sub(spent)) == WAIT_OBJECT_0;
+            if !gone {
+                TerminateProcess(h, 1);
+                gone = WaitForSingleObject(h, 3000) == WAIT_OBJECT_0;
+            }
+            CloseHandle(h);
+            if !gone {
+                left.push(pid);
+            }
+        }
+    }
+    left
+}

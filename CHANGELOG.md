@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- **`close_running`**: copies of the program running from the install
+  folder are closed before installing over it or uninstalling it (the
+  window asks first; WM_CLOSE, then ended after 5 seconds).
+- **`data_dirs`**: the program's own data folders. `--clean` removes
+  them, and the interactive uninstall asks (showing their size).
+- **`uninstall_remove`**: files the program created outside its folder
+  (e.g. its own Send To shortcut), removed on every uninstall.
+- Uninstall prompts are translated, in the language recorded in
+  `install.json` (new `language` field).
+- Apps & Features entries get a `QuietUninstallString` for package
+  managers such as winget.
+
 - Updated the installer accent to red `#ff8172`, with charcoal primary
   button captions and checkbox marks for readable contrast.
 

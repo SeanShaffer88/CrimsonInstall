@@ -292,6 +292,30 @@ only the required steps; an interactive one follows `default`. The GUI's
 elevated relaunch passes `--lang` and `--optional` along. `--json`
 results gain `language` and `post_install_failures`.
 
+Running copies, program data and stray files — since v0.10.0:
+
+```toml
+close_running = true    # close copies running from the install folder
+                        # before installing over it or uninstalling it
+data_dirs = "%APPDATA%\\MyApp;%LOCALAPPDATA%\\MyApp"   # the program's
+                        # own settings/caches/downloads
+uninstall_remove = "%APPDATA%\\Microsoft\\Windows\\SendTo\\MyApp.lnk"
+                        # files the program creates outside its folder
+```
+
+`close_running`: the window asks first ("MyApp is running. Close it and
+continue?"); command-line installs and uninstalls close without asking.
+Closing posts `WM_CLOSE` to the program's top-level windows, waits up to
+5 seconds, then ends the process. `data_dirs`: `--clean` deletes them;
+the interactive uninstall (Uninstall.exe, or Apps & Features) asks, with
+the total size; `--silent` uninstalls keep them. `uninstall_remove`
+files go on every uninstall. Both lists accept only absolute paths at
+least two folders deep after `%VAR%` expansion (an unknown variable or
+`C:\ProgramData` is dropped, never deleted). The uninstall prompts use
+the language recorded in `install.json` (`language`, new in v0.10.0).
+Apps & Features also gets a `QuietUninstallString`
+(`Uninstall.exe --uninstall --silent`), which package managers use.
+
 ## Known limitations (state these, don't hide them)
 
 - A packed exe's identity is the **stamped** one (v0.6.0): project

@@ -85,6 +85,68 @@ fn initial_lang(cfg: &crimsoninstall::InstallerConfig, requested: Option<&str>) 
     crimsoninstall::i18n::pick_initial(&cfg.languages, system)
 }
 
+/// The language recorded in an install folder's install.json, if any.
+fn recorded_language(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("install.json"))
+        .ok()
+        .and_then(|t| crimsoninstall::parse_install_json(&t))
+        .and_then(|r| r.language)
+        .and_then(|l| crimsoninstall::i18n::normalize(&l).map(str::to_string))
+}
+
+/// Close copies of the program running from `dir` (when the config asks
+/// for it). Err names what is still running.
+#[cfg(windows)]
+fn stop_running_copies(
+    cfg: &crimsoninstall::InstallerConfig,
+    dir: &std::path::Path,
+    log: &mut InstallLog,
+) -> Result<(), String> {
+    if !cfg.close_running {
+        return Ok(());
+    }
+    let pids = crimsoninstall::win::processes_in_dir(dir);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    log.line(&format!(
+        "closing {} running process(es) from {}",
+        pids.len(),
+        dir.display()
+    ));
+    let left = crimsoninstall::win::close_processes(&pids, 5000);
+    if left.is_empty() {
+        Ok(())
+    } else {
+        let m = format!(
+            "{} is still running from {} (process {:?})",
+            cfg.program_name,
+            dir.display(),
+            left
+        );
+        log.line(&m);
+        Err(m)
+    }
+}
+
+/// The program's data folders that exist right now.
+fn existing_data_dirs(cfg: &crimsoninstall::InstallerConfig) -> Vec<PathBuf> {
+    cfg.data_dir_paths(&crimsoninstall::install::process_env)
+        .into_iter()
+        .filter(|d| d.exists())
+        .collect()
+}
+
+/// "12.3 MB"-style size for prompts.
+fn human_size(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
 /// Extra relaunch arguments that carry the language and the optional
 /// post-install choice into the elevated process.
 fn post_install_args(lang: &str, chosen: &[bool]) -> String {
@@ -175,8 +237,30 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 repair: cli.repair,
                 progress: Some(&mut progress),
                 free_space,
+                language: Some(lang.clone()),
                 ..Default::default()
             };
+            #[cfg(windows)]
+            if !cli.dry_run {
+                let dir_now = crimsoninstall::resolve_install_dir(
+                    opts.scope,
+                    cfg.dir_name(),
+                    &local,
+                    &pf,
+                    opts.custom_dir.as_deref(),
+                );
+                if let Err(e) = stop_running_copies(&cfg, &dir_now, &mut log) {
+                    if cli.json {
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            crimsoninstall::json_escape(&e)
+                        );
+                    } else {
+                        eprintln!("install failed: {e}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+            }
             match crimsoninstall::install::perform_install_full(
                 &cfg,
                 &opts,
@@ -321,6 +405,29 @@ fn run_cli(cli: &Cli) -> ExitCode {
             }
             let log_path = session_log_path(cli, &cfg);
             let mut log = InstallLog::new(Some(log_path));
+            let plan_dir = crimsoninstall::install::uninstall_plan(
+                &cfg,
+                opts2.scope,
+                &local,
+                &pf,
+                opts2.custom_dir.as_deref(),
+            )
+            .install_dir;
+            #[cfg(windows)]
+            if let Err(e) = stop_running_copies(&cfg, &plan_dir, &mut log) {
+                eprintln!("uninstall failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            // `--clean` removes the program's data folders too; an
+            // interactive `--uninstall` (Apps & Features) asks.
+            let data = existing_data_dirs(&cfg);
+            #[allow(unused_mut)]
+            let mut remove_data = cli.action == Action::Clean;
+            #[cfg(windows)]
+            if !remove_data && !data.is_empty() && !cli.silent && !cli.json {
+                let lang = recorded_language(&plan_dir).unwrap_or_else(|| initial_lang(&cfg, None));
+                remove_data = gui::ask_remove_data(&cfg, &lang, &data);
+            }
             match perform_uninstall(
                 &cfg,
                 opts2.scope,
@@ -331,6 +438,16 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 &mut log,
             ) {
                 Ok(dir) => {
+                    for f in cfg.uninstall_remove_paths(&crimsoninstall::install::process_env) {
+                        if f.is_file() && std::fs::remove_file(&f).is_ok() {
+                            log.line(&format!("removed {}", f.display()));
+                        }
+                    }
+                    if remove_data {
+                        for f in crimsoninstall::install::remove_data_dirs(&data, &mut log) {
+                            eprintln!("warning: {f}");
+                        }
+                    }
                     if cli.json {
                         println!(
                             "{{\"ok\":true,\"removed\":\"{}\"}}",
@@ -484,9 +601,13 @@ fn main() -> ExitCode {
     {
         #[cfg(windows)]
         {
-            if gui::confirm_uninstall() {
+            if let Some(remove_data) = gui::confirm_uninstall() {
                 let c = Cli {
-                    action: Action::Uninstall,
+                    action: if remove_data {
+                        Action::Clean
+                    } else {
+                        Action::Uninstall
+                    },
                     silent: true,
                     ..Cli::default()
                 };
@@ -782,9 +903,43 @@ mod gui {
         }
     }
 
-    pub fn confirm_uninstall() -> bool {
+    /// Yes/No question box; true on Yes.
+    fn ask(text: &str, caption: &str) -> bool {
+        let t = w(text);
+        let c = w(caption);
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                t.as_ptr(),
+                c.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            ) == IDYES
+        }
+    }
+
+    /// Ask whether to delete the program's data folders too.
+    pub fn ask_remove_data(
+        cfg: &crimsoninstall::InstallerConfig,
+        lang: &str,
+        dirs: &[PathBuf],
+    ) -> bool {
+        let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        let size = super::human_size(crimsoninstall::install::data_size(dirs));
+        ask(
+            &i18n::f(
+                lang,
+                "removeData",
+                &[&cfg.program_name, &size, &list.join("\r\n")],
+            ),
+            &i18n::f(lang, "uninstallTitle", &[&cfg.program_name]),
+        )
+    }
+
+    /// The Uninstall.exe confirmation, in the language recorded at
+    /// install time. `None` = cancelled; `Some(true)` = also remove the
+    /// program's data folders.
+    pub fn confirm_uninstall() -> Option<bool> {
         let cfg = config::active().cfg.clone();
-        // Detailed confirmation: exactly what will and will not go.
         let (local, pf) = base_dirs();
         let custom = self_install_dir();
         let plan = crimsoninstall::install::uninstall_plan(
@@ -794,16 +949,19 @@ mod gui {
             &pf,
             custom.as_deref(),
         );
-        let text = w(&crimsoninstall::uninstall_plan_text(&plan));
-        let cap = w(&format!("Uninstall {}", cfg.program_name));
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                text.as_ptr(),
-                cap.as_ptr(),
-                MB_YESNO | MB_ICONQUESTION,
-            ) == IDYES
+        let lang = super::recorded_language(&plan.install_dir)
+            .unwrap_or_else(|| super::initial_lang(&cfg, None));
+        let caption = i18n::f(&lang, "uninstallTitle", &[&cfg.program_name]);
+        let text = i18n::f(
+            &lang,
+            "uninstallConfirm",
+            &[&cfg.program_name, &plan.install_dir.display().to_string()],
+        );
+        if !ask(&text, &caption) {
+            return None;
         }
+        let data = super::existing_data_dirs(&cfg);
+        Some(!data.is_empty() && ask_remove_data(&cfg, &lang, &data))
     }
 
     // LoadIconW / LoadImageW take MAKEINTRESOURCE(1): an integer cast
@@ -1725,6 +1883,7 @@ mod gui {
                 cancel: Some(&cancel),
                 progress: Some(&mut progress),
                 free_space,
+                language: Some(lang.clone()),
                 ..Default::default()
             };
             let exe = self_exe();
@@ -2153,6 +2312,30 @@ mod gui {
                                 );
                             }
                             return 0;
+                        }
+                        // A running copy would lock its files: offer to
+                        // close it first (installer.toml close_running).
+                        if cfg.close_running {
+                            let running = win::processes_in_dir(&dir);
+                            if !running.is_empty() {
+                                let title = cfg.title();
+                                if !ask(&i18n::f(&st.lang, "running", &[&cfg.program_name]), &title)
+                                {
+                                    return 0;
+                                }
+                                if !win::close_processes(&running, 5000).is_empty() {
+                                    let text =
+                                        w(&i18n::f(&st.lang, "notClosed", &[&cfg.program_name]));
+                                    let cap = w(&title);
+                                    MessageBoxW(
+                                        hwnd,
+                                        text.as_ptr(),
+                                        cap.as_ptr(),
+                                        MB_OK | MB_ICONERROR,
+                                    );
+                                    return 0;
+                                }
+                            }
                         }
                         // Collision: a foreign non-empty folder needs an
                         // explicit Overwrite decision first.
