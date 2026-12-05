@@ -31,30 +31,22 @@ jobs:
           path: dist/*
 
   build-arm64:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
-          components: llvm-tools
-      - name: MSVC ARM64 environment
-        uses: ilammy/msvc-dev-cmd@c1ed231f339aec74961130db0459823a08f1b215 # v1.9.0
-        with:
-          arch: arm64
-      - name: Build (release, arm64 windows msvc)
-        run: cargo build --release --target aarch64-pc-windows-msvc
-      - name: Stage arm64 setup
-        shell: pwsh
+          targets: aarch64-pc-windows-gnullvm
+      - name: Build (release, arm64 windows gnullvm) in cross image
         run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          $name = "CrimsonInstall-v$ver-arm64-Setup.exe"
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/aarch64-pc-windows-msvc/release/crimsoninstall.exe "dist/$name"
-          Push-Location dist
-          $h = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
-          "$h  $name" | Set-Content arm64-sha256.txt -Encoding ascii
-          Pop-Location
+          docker run --rm             -v "$GITHUB_WORKSPACE:/project" -w /project             -v "$GITHUB_WORKSPACE/.cargo-home:/cargo-home"             -e CARGO_HOME=/cargo-home             ghcr.io/cross-rs/aarch64-pc-windows-gnullvm:main             cargo build --release --target aarch64-pc-windows-gnullvm
+      - name: Stage arm64 setup
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="CrimsonInstall-v${ver}-arm64-Setup.exe"
+          mkdir -p dist
+          cp target/aarch64-pc-windows-gnullvm/release/crimsoninstall.exe "dist/$name"
+          (cd dist && sha256sum "$name" > arm64-sha256.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arm64-dist
