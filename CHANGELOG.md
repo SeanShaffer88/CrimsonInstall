@@ -5,6 +5,8 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
 - **Uninstall is now all-or-nothing for the registry.** If an uninstall
   fails partway through, the registry entries it had already removed
   (file associations, context menus) are put back exactly as they were,

@@ -291,12 +291,12 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.12.1. The installer has been field-verified on a real Windows PC —
+v0.13.0. The installer has been field-verified on a real Windows PC —
 install, UAC elevation, shortcuts, file associations, uninstall, failed-upgrade
 restore, components, task phases, and the update channel (run-sheet runs 1–10)
 — and end to end under Wine; see `QUALITY.md` for the per-area evidence. A field run-sheet
 is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
-with an automated checker (`scripts/field-verify.ps1`).
+with an automated checker (`scripts/field-verify.ps1`, incl. scripted runs 7–10).
 
 Design notes for the next big capabilities (components/tasks, a sandboxed
 task DSL, and an opt-in update channel) are in
