@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-05
+
+- Release assets now include a Linux build of the command-line tool
+  (`CrimsonInstall-v<ver>-x64-linux.tar.gz`; pack/inspect/strip/extract/hash
+  work on Linux, the GUI is Windows-only), with its SHA-256 appended to
+  `SHA256SUMS.txt`.
+- README Status section refreshed (was stale at v0.6.0).
+- `cargo clippy --all-targets -- -D warnings` is now clean on non-Windows
+  hosts; the Windows gate is unchanged.
+
 ## [0.10.0] - 2026-12-05
 
 - **`close_running`**: copies of the program running from the install

@@ -9,16 +9,45 @@ permissions:
   contents: write
 
 jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Build (release, linux)
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+      - name: Stage linux tarball
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="CrimsonInstall-v${ver}-x64-linux.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/$name" -C target/x86_64-unknown-linux-gnu/release crimsoninstall
+          (cd dist && sha256sum "$name" > linux-sha256.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-dist
+          path: dist/*
+
   stage:
+    needs: build-linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      - name: Fetch linux dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-dist
+          path: dist
       - name: Stage dist (scripts/build-release.ps1)
         shell: pwsh
-        run: scripts/build-release.ps1
+        run: |
+          scripts/build-release.ps1
+          Add-Content dist/SHA256SUMS.txt (Get-Content dist/linux-sha256.txt) -Encoding ascii
       - name: Extract release notes (this version's CHANGELOG section only)
         shell: pwsh
         run: |
@@ -43,5 +72,6 @@ jobs:
           files: |
             dist/CrimsonInstall-*-x64-Setup.exe
             dist/CrimsonInstall-*-x64-Portable.zip
+            dist/CrimsonInstall-*-x64-linux.tar.gz
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
