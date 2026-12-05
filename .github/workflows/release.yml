@@ -30,30 +30,8 @@ jobs:
           name: linux-dist
           path: dist/*
 
-  build-arm64:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-gnullvm
-      - name: Build (release, arm64 windows gnullvm) in cross image
-        run: |
-          docker run --rm             -v "$GITHUB_WORKSPACE:/project" -w /project             -v "$GITHUB_WORKSPACE/.cargo-home:/cargo-home"             -e CARGO_HOME=/cargo-home             ghcr.io/cross-rs/aarch64-pc-windows-gnullvm:main             cargo build --release --target aarch64-pc-windows-gnullvm
-      - name: Stage arm64 setup
-        run: |
-          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          name="CrimsonInstall-v${ver}-arm64-Setup.exe"
-          mkdir -p dist
-          cp target/aarch64-pc-windows-gnullvm/release/crimsoninstall.exe "dist/$name"
-          (cd dist && sha256sum "$name" > arm64-sha256.txt)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: arm64-dist
-          path: dist/*
-
   stage:
-    needs: [build-linux, build-arm64]
+    needs: build-linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -65,17 +43,11 @@ jobs:
         with:
           name: linux-dist
           path: dist
-      - name: Fetch arm64 dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: arm64-dist
-          path: dist
       - name: Stage dist (scripts/build-release.ps1)
         shell: pwsh
         run: |
           scripts/build-release.ps1
           Add-Content dist/SHA256SUMS.txt (Get-Content dist/linux-sha256.txt) -Encoding ascii
-          Add-Content dist/SHA256SUMS.txt (Get-Content dist/arm64-sha256.txt) -Encoding ascii
       - name: Extract release notes (this version's CHANGELOG section only)
         shell: pwsh
         run: |

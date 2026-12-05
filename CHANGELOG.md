@@ -16,8 +16,9 @@
   (the partial file is removed with the rest of the run's files).
 - **`--keep-data`:** uninstall/clean flag to leave the program's data
   folders untouched.
-- **ARM64 Windows release asset** (`CrimsonInstall-v<ver>-arm64-Setup.exe`,
-  aarch64-pc-windows-gnullvm) built in CI alongside x64 and Linux.
+- **ARM64 compile gate:** CI now type-checks the crate for
+  `aarch64-pc-windows-gnullvm` on every run (ARM64 Windows binary asset
+  pending a runner toolchain).
 - **Stronger DEFLATE:** the encoder now uses lazy matching with hash chains
   (depth 128, 32 KB window) instead of greedy chain-1 — beats zlib level 6
   on the cross-check vectors; still dependency-free.
