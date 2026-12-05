@@ -1,4 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(
+    not(windows),
+    allow(dead_code, unused_variables, clippy::unnecessary_literal_unwrap)
+)]
 //! CrimsonInstall binary: CLI dispatch (all platforms) + Win32 GUI (Windows).
 //! The GUI is a thin surface over the operations in `install.rs`.
 
