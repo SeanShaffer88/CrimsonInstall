@@ -402,3 +402,44 @@ fn cancel_during_upgrade_restores_overwritten_file() {
     assert!(!root.join("big.bin").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn write_error_during_extraction_restores_overwritten_files() {
+    use crimsoninstall::install::extract_payload_ctx;
+    let root = std::env::temp_dir().join(format!(
+        "crimson-writeerr-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("tmp");
+    // Existing install: keep.txt has old content; "sub" is a directory,
+    // so writing a payload FILE named "sub" will fail mid-extraction.
+    std::fs::write(root.join("keep.txt"), b"OLD").expect("seed");
+    std::fs::create_dir_all(root.join("sub")).expect("seed dir");
+    let entries = vec![
+        ("keep.txt".to_string(), b"NEW".to_vec()),
+        ("sub".to_string(), b"payload".to_vec()),
+    ];
+    let blob = pack_archive(&entries);
+    let mut prior: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let err = extract_payload_ctx(
+        &blob,
+        &root,
+        false,
+        None,
+        &mut |_| {},
+        &|_| {},
+        None,
+        &mut prior,
+    )
+    .expect_err("write to existing directory must fail");
+    assert_ne!(err.to_string(), crimsoninstall::install::ERR_CANCELLED);
+    // keep.txt must be back to the OLD bytes; the failed "sub" must not
+    // exist as a file.
+    assert_eq!(std::fs::read(root.join("keep.txt")).expect("read"), b"OLD");
+    assert!(root.join("sub").is_dir(), "directory untouched");
+    let _ = std::fs::remove_dir_all(&root);
+}

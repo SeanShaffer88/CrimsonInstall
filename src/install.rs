@@ -238,8 +238,49 @@ pub fn extract_payload_ctx(
             }
         }
         let rel_path = Path::new(rel);
-        let dest = guard_target(rel_path, target)?;
-        let skip = !dry_run && skip_unchanged.map(|s| s(&dest, data)).unwrap_or(false);
+        // The whole per-file step is fallible: ANY error here (guard,
+        // mkdir, create, write, or a mid-file cancel) restores everything
+        // this run already wrote, so a failed extraction never leaves
+        // replaced files half-upgraded.
+        let step = (|prior: &mut RestoreLog| -> io::Result<(PathBuf, bool)> {
+            let dest = guard_target(rel_path, target)?;
+            let skip = !dry_run && skip_unchanged.map(|s| s(&dest, data)).unwrap_or(false);
+            if skip {
+                return Ok((dest, true));
+            }
+            if !dry_run {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                // Write in chunks so a cancel request lands mid-file for
+                // large payloads instead of only between files.
+                const CHUNK: usize = 1 << 20;
+                // Journal the previous content BEFORE truncating the file,
+                // so a cancel mid-write can put the old bytes back.
+                prior.push((dest.clone(), fs::read(&dest).ok()));
+                let mut file = fs::File::create(&dest)?;
+                let mut off = 0usize;
+                while off < data.len() {
+                    if let Some(flag) = cancel {
+                        if flag.load(Ordering::SeqCst) {
+                            drop(file);
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
+                        }
+                    }
+                    let end = (off + CHUNK).min(data.len());
+                    io::Write::write_all(&mut file, &data[off..end])?;
+                    off = end;
+                }
+            }
+            Ok((dest, false))
+        })(prior);
+        let (dest, skip) = match step {
+            Ok(v) => v,
+            Err(e) => {
+                restore_log(prior);
+                return Err(e);
+            }
+        };
         if skip {
             bytes_done += data.len() as u64;
             progress(&ProgressInfo {
@@ -251,31 +292,6 @@ pub fn extract_payload_ctx(
             });
             after_file(idx + 1);
             continue;
-        }
-        if !dry_run {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            // Write in chunks so a cancel request lands mid-file for
-            // large payloads instead of only between files.
-            const CHUNK: usize = 1 << 20;
-            // Journal the previous content BEFORE truncating the file,
-            // so a cancel mid-write can put the old bytes back.
-            prior.push((dest.clone(), fs::read(&dest).ok()));
-            let mut file = fs::File::create(&dest)?;
-            let mut off = 0usize;
-            while off < data.len() {
-                if let Some(flag) = cancel {
-                    if flag.load(Ordering::SeqCst) {
-                        drop(file);
-                        restore_log(prior);
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
-                    }
-                }
-                let end = (off + CHUNK).min(data.len());
-                io::Write::write_all(&mut file, &data[off..end])?;
-                off = end;
-            }
         }
         bytes_done += data.len() as u64;
         written.push(dest);

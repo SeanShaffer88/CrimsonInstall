@@ -5,6 +5,14 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-05
+
+- **Fixed: a write error during extraction now also restores the old
+  files.** Cancel and post-extraction failures already put previous file
+  contents back; a mid-extraction write error (e.g. disk full, locked
+  file) used to exit without restoring files already replaced in that
+  run. Every extraction error now restores the old version.
+
 ## [0.12.0] - 2026-12-05
 
 - **Optional components.** A project can now split its files into named
