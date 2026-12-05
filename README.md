@@ -287,6 +287,10 @@ v0.10.0. The installer has been field-verified on a real Windows PC —
 install, UAC elevation, shortcuts, file associations, uninstall — and
 end to end under Wine; see `QUALITY.md` for the per-area evidence. A field run-sheet
 is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
-with an automated checker (`scripts/field-verify.ps1`). Pack,
+with an automated checker (`scripts/field-verify.ps1`).
+
+Design notes for the next big capabilities (components/tasks, a sandboxed
+task DSL, and an opt-in update channel) are in
+[`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md). Pack,
 inspect, strip, and extract are verified on the build host,
 including two proof packs in `dist/proof/`.
