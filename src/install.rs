@@ -394,6 +394,24 @@ impl InstallLog {
     }
 }
 
+/// The installed version when an install over an existing own install
+/// would be a downgrade: the target record is ours, it carries a
+/// version, and that version is strictly newer than this installer's.
+/// Repair restores the payload as-is, so it never counts. The install
+/// guard refuses on exactly this condition; the window asks for
+/// consent on it. One check, shared by both.
+pub fn downgrade_installed_version(
+    prior_record: Option<&InstalledRecord>,
+    version: &str,
+    repair: bool,
+) -> Option<String> {
+    if repair {
+        return None;
+    }
+    let prior = prior_record.and_then(|r| r.version.clone())?;
+    (compare_versions(version, &prior) == std::cmp::Ordering::Less).then_some(prior)
+}
+
 /// Version-aware upgrade description for a target that is already ours:
 /// refuse a downgrade without an explicit force, describe everything
 /// else honestly in the log.
@@ -406,8 +424,8 @@ fn upgrade_or_refuse(
     let prior = prior_record.and_then(|r| r.version.clone());
     if let Some(prior) = prior {
         use std::cmp::Ordering;
-        match compare_versions(version, &prior) {
-            Ordering::Less if !force => {
+        if downgrade_installed_version(prior_record, version, false).is_some() {
+            if !force {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!(
@@ -415,9 +433,10 @@ fn upgrade_or_refuse(
                     ),
                 ));
             }
-            Ordering::Less => {
-                log.line(&format!("downgrading from {prior} to {version} (--force)"));
-            }
+            log.line(&format!("downgrading from {prior} to {version} (--force)"));
+            return Ok(());
+        }
+        match compare_versions(version, &prior) {
             Ordering::Equal => {
                 log.line(&format!("reinstalling {version} over itself"));
             }
@@ -426,6 +445,7 @@ fn upgrade_or_refuse(
                     "existing install found; upgrading from {prior} to {version}"
                 ));
             }
+            Ordering::Less => {}
         }
     } else {
         // Pre-version-tracking record: behave as before.
