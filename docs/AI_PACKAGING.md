@@ -378,6 +378,11 @@ Apps & Features also gets a `QuietUninstallString`
   install of the same project needs the user's Overwrite confirmation
   (GUI) or `--force` (CLI); a previous install of ours upgrades in
   place.
+- An installer older than the installed version is a downgrade. The
+  window asks first: it shows the installed version and the installer
+  version, and a yes installs the older version. A no changes nothing.
+  The CLI still refuses a silent downgrade without `--force`. No
+  prompt appears in a headless run.
 - Output is **unsigned** (SEAN's standing rule: no signing unless
   required). Windows SmartScreen will warn on first run.
 - **No integrity guarantee beyond the bundle CRC.** The CRC-32 on a

@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.13.0
+# QUALITY.md — CrimsonInstall v0.14.0
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -21,6 +21,7 @@ Unverified; nothing here inflates past the evidence.
 | Install plan as data | Verified | Tests assert the plan's files, shortcut specs, registry writes and Run entry without Windows; `--dry-run` returns the plan and creates nothing |
 | Cancellation | Verified (host) | Test flips the cancel flag after the second of six files via the after-file hook: install fails as cancelled, this run's files are removed, no `install.json` |
 | Collision + disk space | Verified (host) | `classify_target` Fresh/Ours/Foreign tests; foreign target refuses without force and proceeds with it; `space_ok`/`required_space` tested with injected free-space values, and a zero-free-space install is refused |
+| Downgrade prompt (window) | Verified (host) | One pure check, `downgrade_installed_version`, feeds both the install guard and the window prompt; tests pin the decision (newer installed version prompts, equal and older do not, repair does not, a missing record or a record without a version does not). The window flow itself is Windows-only and Unverified on a real PC |
 | Progress reporting | Verified (host) | Callback test asserts per-file "N of M" descriptions and a final 100% |
 | Uninstall plan | Verified (host) | Plan rebuilt from `install.json` lists files, shortcut names and the Run entry; will/won't-remove text renders; uninstall removes the payload files |
 | File associations (config, plan, capture/removal logic) | Verified (host) | Parser tests (defaults, normalization, duplicate/invalid rejection, serializer round-trip); plan tests assert the five `Software\Classes` writes per association under HKCU and HKLM with resolved icon/command; install/uninstall post-conditions run against an in-memory `RegistryStore` model: previous default captured in `install.json` and restored, ProgId tree removed when created-by-us, changed pre-existing ProgId kept, third-party-claimed default left alone, upgrade carries the original previous default; pack rejects an association target missing from the payload (library + CLI), and a packed project installs its associations identically |

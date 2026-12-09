@@ -428,6 +428,22 @@ const TABLE: &[Row] = &[
         "폴더\r\n{0}\r\n이(가) 이미 있으며 이 설치 프로그램이 만든 것이 아닙니다.\r\n\r\n{1}(으)로 내용을 덮어쓸까요? 이전 설치 파일은 교체되며, 이름이 같은 다른 파일도 덮어쓸 수 있습니다.",
         "文件夹\r\n{0}\r\n已存在，且不是由此安装程序创建的。\r\n\r\n要用 {1} 覆盖其内容吗？之前安装的文件会被替换；同名的其他文件也可能被覆盖。",
     ]),
+    ("downgradeText", [
+        "A newer version is installed.\r\n\r\nInstalled: {0}\r\nThis installer: {1}\r\n\r\nInstall the older version anyway?",
+        "Ya hay instalada una versión más reciente.\r\n\r\nInstalada: {0}\r\nEste instalador: {1}\r\n\r\n¿Instalar la versión anterior de todos modos?",
+        "Une version plus récente est déjà installée.\r\n\r\nInstallée : {0}\r\nCe programme d'installation : {1}\r\n\r\nInstaller quand même la version plus ancienne ?",
+        "Eine neuere Version ist bereits installiert.\r\n\r\nInstalliert: {0}\r\nDieser Installer: {1}\r\n\r\nDie ältere Version trotzdem installieren?",
+        "È già installata una versione più recente.\r\n\r\nInstallata: {0}\r\nQuesto programma di installazione: {1}\r\n\r\nInstallare comunque la versione precedente?",
+        "Uma versão mais recente já está instalada.\r\n\r\nInstalada: {0}\r\nEste instalador: {1}\r\n\r\nInstalar a versão mais antiga mesmo assim?",
+        "Уже установлена более новая версия.\r\n\r\nУстановлена: {0}\r\nЭтот установщик: {1}\r\n\r\nВсё равно установить более старую версию?",
+        "より新しいバージョンが既にインストールされています。\r\n\r\nインストール済み: {0}\r\nこのインストーラー: {1}\r\n\r\n古いバージョンをインストールしますか?",
+        "더 최신 버전이 이미 설치되어 있습니다.\r\n\r\n설치됨: {0}\r\n이 설치 프로그램: {1}\r\n\r\n이전 버전을 설치할까요?",
+        "已安装了更新的版本。\r\n\r\n已安装：{0}\r\n此安装程序：{1}\r\n\r\n仍要安装较旧的版本吗？",
+    ]),
+    ("installOlder", [
+        "Install older version", "Instalar la versión anterior", "Installer la version plus ancienne", "Ältere Version installieren", "Installa la versione precedente",
+        "Instalar a versão mais antiga", "Установить старую версию", "古いバージョンをインストール", "이전 버전 설치", "安装较旧版本",
+    ]),
     ("needsBuild", [
         "This program needs Windows build {0} or newer (this machine: {1}).",
         "Este programa requiere Windows build {0} o posterior (este equipo: {1}).",

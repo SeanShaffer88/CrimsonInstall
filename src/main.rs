@@ -2600,6 +2600,7 @@ mod gui {
                         {
                             st.pending_opts = Some(opts);
                             st.install_dir = dir.clone();
+                            set_text(GetDlgItem(hwnd, ID_WARN_OVERWRITE), tr(st, "overwrite"));
                             set_text(
                                 GetDlgItem(hwnd, ID_WARN_TEXT),
                                 &i18n::f(
@@ -2611,6 +2612,43 @@ mod gui {
                             show(&st.view2, false);
                             show(&st.view_w, true);
                             return 0;
+                        }
+                        // Downgrade: the folder holds our own install at
+                        // a newer version than this installer. The same
+                        // warning view asks first, with an install-older
+                        // button; its confirm starts the install with
+                        // force, its abort changes nothing.
+                        if crimsoninstall::classify_target(&dir)
+                            == crimsoninstall::TargetState::Ours
+                        {
+                            let prior = std::fs::read_to_string(dir.join("install.json"))
+                                .ok()
+                                .and_then(|t| crimsoninstall::parse_install_json(&t));
+                            if let Some(installed) =
+                                crimsoninstall::install::downgrade_installed_version(
+                                    prior.as_ref(),
+                                    &cfg.version,
+                                    false,
+                                )
+                            {
+                                st.pending_opts = Some(opts);
+                                st.install_dir = dir.clone();
+                                set_text(
+                                    GetDlgItem(hwnd, ID_WARN_OVERWRITE),
+                                    tr(st, "installOlder"),
+                                );
+                                set_text(
+                                    GetDlgItem(hwnd, ID_WARN_TEXT),
+                                    &i18n::f(
+                                        &st.lang,
+                                        "downgradeText",
+                                        &[&installed, &cfg.version],
+                                    ),
+                                );
+                                show(&st.view2, false);
+                                show(&st.view_w, true);
+                                return 0;
+                            }
                         }
                         start_install(hwnd, st, opts, dir, false);
                         0

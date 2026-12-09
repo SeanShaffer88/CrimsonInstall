@@ -5,6 +5,16 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-09
+
+- **The installer window now asks before a downgrade.** Run an older
+  installer over a newer install. The window shows the installed
+  version and the installer version. It asks one question. A yes
+  installs the older version. A no changes nothing on disk.
+- **The command line does not change.** `--install --silent` still
+  refuses a downgrade without `--force`. No prompt appears in a
+  headless run.
+
 ## [0.13.0] - 2026-12-05
 
 - **Uninstall is now all-or-nothing for the registry.** If an uninstall
