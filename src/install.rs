@@ -640,12 +640,13 @@ pub fn perform_install_full(
                 ),
             )?;
             // The uninstaller is this same binary, copied in as
-            // Uninstall.exe. A PACKED installer copies only its stub
-            // prefix (v0.6.0): uninstall reads install.json + the registry
-            // and never the bundle, so the copy omits it. Template-mode
-            // installs (no bundle) copy the whole file, as before; any
-            // read failure falls back to a plain copy - never fail an
-            // install over this.
+            // Uninstall.exe. A PACKED installer copies its stub plus a
+            // small config-only bundle (v0.15.0): the copy resolves the
+            // real project config at startup, so uninstall tasks and
+            // data folders apply, while the payload stays out and the
+            // copy stays small. Template-mode installs (no bundle) copy
+            // the whole file, as before; any read failure falls back to
+            // a plain copy - never fail an install over this.
             let uninst = dir.join("Uninstall.exe");
             if self_exe != uninst && self_exe.exists() {
                 restore.push((uninst.clone(), fs::read(&uninst).ok()));

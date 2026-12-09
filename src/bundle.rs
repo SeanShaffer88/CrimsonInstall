@@ -336,17 +336,52 @@ pub fn has_bundle(bytes: &[u8]) -> bool {
 }
 
 /// The bytes to copy as `Uninstall.exe` for a running installer: when
-/// the running exe is a PACKED installer (valid bundle footer), only
-/// its stub prefix — everything before the bundle, i.e. the (stamped)
-/// stub — is copied; uninstall reads `install.json` + the registry and
-/// never the bundle, so the copy stays small. A template-mode exe (no
-/// bundle) is copied whole. Any footer-parse oddity falls back to the
-/// full bytes: an install must never fail over this.
+/// the running exe is a PACKED installer (valid bundle footer), the
+/// copy is the stub prefix plus a small bundle that carries only the
+/// `.crimson/` entries (the project config and the license). The
+/// payload entries stay out, so the copy stays small, but the
+/// uninstaller still resolves the real project config at startup:
+/// `[[task]]` steps (pre_uninstall / post_uninstall), `data_dirs` and
+/// the rest of the config apply to uninstall and `--clean` exactly as
+/// they do to install. Before v0.15.0 the copy was the bare stub; it
+/// silently fell back to the template config, so uninstall tasks never
+/// ran. A template-mode exe (no bundle) is copied whole. Any
+/// footer/archive oddity falls back to the stub prefix alone: an
+/// install must never fail over this.
 pub fn uninstaller_bytes(self_bytes: &[u8]) -> Vec<u8> {
-    match find_bundle(self_bytes) {
-        Some(found) => self_bytes[..found.stub_len].to_vec(),
-        None => self_bytes.to_vec(),
+    let Some(found) = find_bundle(self_bytes) else {
+        return self_bytes.to_vec();
+    };
+    let stub = &self_bytes[..found.stub_len];
+    match config_only_bundle(&found.bundle) {
+        Some(bundle) => {
+            let mut out = Vec::with_capacity(stub.len() + bundle.len() + FOOTER_LEN);
+            out.extend_from_slice(stub);
+            out.extend_from_slice(&bundle);
+            out.extend_from_slice(MAGIC.as_slice());
+            out.extend_from_slice(&(bundle.len() as u64).to_le_bytes());
+            out.extend_from_slice(&crc32(&bundle).to_le_bytes());
+            out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        }
+        None => stub.to_vec(),
     }
+}
+
+/// The `.crimson/` entries of a bundle archive, repacked on their own:
+/// the project config and license an uninstaller copy carries. `None`
+/// when the archive does not unpack or holds no config entry.
+fn config_only_bundle(bundle: &[u8]) -> Option<Vec<u8>> {
+    let entries = unpack_archive(bundle).ok()?;
+    let kept: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .filter(|(p, _)| p.starts_with(".crimson/"))
+        .collect();
+    if !kept.iter().any(|(p, _)| p == CONFIG_ENTRY) {
+        return None;
+    }
+    Some(crate::pack_archive_v2(&kept, crate::Compression::Store))
 }
 
 /// Resolve an appended bundle into (config, payload archive blob,
