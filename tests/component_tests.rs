@@ -390,3 +390,41 @@ path = "../escape.txt"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ------------------------------------------------------- uninstaller config
+
+#[test]
+fn uninstaller_copy_keeps_the_project_config() {
+    let cfg = parse_config(
+        r#"
+program_name = "T"
+version = "1"
+exe_name = "t.exe"
+
+[[task]]
+phase = "pre_uninstall"
+run = "t.exe"
+args = "--restore"
+"#,
+    )
+    .expect("parse");
+    let stub = b"MZ fake stub bytes".to_vec();
+    let payload = vec![("t.exe".to_string(), b"payload".to_vec())];
+    let packed =
+        crimsoninstall::bundle::build_packed(&stub, &cfg, "license", &payload).expect("pack");
+    let copy = crimsoninstall::bundle::uninstaller_bytes(&packed);
+    // The copy resolves the real config, tasks included.
+    let (back, blob, _) = crimsoninstall::bundle::source_from_bytes(&copy).expect("resolve copy");
+    assert_eq!(back.program_name, "T");
+    assert_eq!(back.post_install.len(), 1);
+    assert_eq!(
+        back.post_install[0].phase,
+        crimsoninstall::TaskPhase::PreUninstall
+    );
+    assert_eq!(back.post_install[0].run, "t.exe");
+    assert_eq!(back.post_install[0].args, "--restore");
+    // The payload stays out of the copy.
+    let entries = crimsoninstall::unpack_archive(&blob).expect("unpack copy bundle");
+    assert!(entries.iter().all(|(p, _)| p.starts_with(".crimson/")));
+    assert!(copy.len() < packed.len());
+}

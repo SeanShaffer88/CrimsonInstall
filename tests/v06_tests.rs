@@ -431,7 +431,7 @@ fn packed_stamped_end_to_end_and_slim_uninstaller() {
     );
 
     // Install from the packed bytes, with the packed exe as self_exe:
-    // Uninstall.exe must be the slim stamped-stub prefix.
+    // Uninstall.exe must be the stamped stub plus a config-only bundle.
     let root = std::env::temp_dir().join(format!("ci-v06-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("mkdir");
@@ -457,11 +457,15 @@ fn packed_stamped_end_to_end_and_slim_uninstaller() {
     assert!(rep.install_dir.join("FixApp.exe").exists());
     let uninst = std::fs::read(rep.install_dir.join("Uninstall.exe")).expect("uninstaller");
     assert_eq!(
-        uninst, stamped_stub,
-        "slim uninstaller = stamped stub prefix"
+        &uninst[..stamped_stub.len()],
+        stamped_stub.as_slice(),
+        "uninstaller copy starts with the stamped stub"
     );
     assert!(uninst.len() < packed.len());
-    assert!(find_bundle(&uninst).is_none());
+    // The copy resolves the real project config (v0.15.0): uninstall
+    // tasks and data folders apply from the copy exactly as from Setup.
+    let (ucfg, _, _) = source_from_bytes(&uninst).expect("copy source");
+    assert_eq!(ucfg, cfg);
     // The slim copy still carries the stamped identity.
     assert_eq!(get(&version_map(&uninst), "ProductName"), Some("FixApp"));
 

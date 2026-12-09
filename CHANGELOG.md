@@ -5,6 +5,15 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-09
+
+- **Uninstall tasks now run.** The `Uninstall.exe` copy placed at
+  install time now carries the project config. Before this fix the
+  copy held no config. It fell back to the template config. A
+  `pre_uninstall` or `post_uninstall` task never ran, and `--clean`
+  did not see the project data folders. The copy still leaves the
+  payload out, so it stays small.
+
 ## [0.14.0] - 2026-12-09
 
 - **The installer window now asks before a downgrade.** Run an older
