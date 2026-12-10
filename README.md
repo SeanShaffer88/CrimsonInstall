@@ -2,12 +2,18 @@
 
 Build a small Windows setup program from a reusable template.
 
+**On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
+
+## Start here
+
 Start with the example if you want to package your own app. This is a developer template, not an installer users need to add to Windows.
 
 [Downloads](https://github.com/SeanShaffer88/CrimsonInstall/releases)
 
+## Help and reference
+
 <details>
-<summary>Full guide and reference</summary>
+<summary>Usage and troubleshooting</summary>
 
 ## TL;DR
 
@@ -239,6 +245,35 @@ installers, they might.
 - **Colours:** charcoal `#1A1A1E` background, red `#ff8172`
   accents. Per-Monitor DPI v2, set in the embedded manifest.
 
+## Sample payload
+
+The sample payload is a `SampleApp.bat` script that says hello, plus
+text files. A template cannot ship a real sample program for every
+project. Real projects put their real `.exe` in `payload/` and set
+`exe_name` to it.
+
+## Status
+
+v0.14.0. New in this version: the installer window asks before a
+downgrade, when an older installer runs over a newer install.
+The installer has been field-verified on a real Windows PC —
+install, UAC elevation, shortcuts, file associations, uninstall, failed-upgrade
+restore, components, task phases, and the update channel (run-sheet runs 1–10)
+— and end to end under Wine; see `QUALITY.md` for the per-area evidence. A field run-sheet
+is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
+with an automated checker (`scripts/field-verify.ps1`, incl. scripted runs 7–10).
+
+Design notes for the next big capabilities (components/tasks, a sandboxed
+task DSL, and an opt-in update channel) are in
+[`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md). Pack,
+inspect, strip, and extract are verified on the build host,
+including two proof packs in `dist/proof/`.
+
+</details>
+
+<details>
+<summary>Build, tests and automation</summary>
+
 ## Command line
 
 Everything the window can do can be done from the command line:
@@ -292,29 +327,5 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 `scripts/build-release.ps1` stages `dist/` with the demo installer,
 a Portable.zip, and `SHA256SUMS.txt`.
-
-## Sample payload
-
-The sample payload is a `SampleApp.bat` script that says hello, plus
-text files. A template cannot ship a real sample program for every
-project. Real projects put their real `.exe` in `payload/` and set
-`exe_name` to it.
-
-## Status
-
-v0.14.0. New in this version: the installer window asks before a
-downgrade, when an older installer runs over a newer install.
-The installer has been field-verified on a real Windows PC —
-install, UAC elevation, shortcuts, file associations, uninstall, failed-upgrade
-restore, components, task phases, and the update channel (run-sheet runs 1–10)
-— and end to end under Wine; see `QUALITY.md` for the per-area evidence. A field run-sheet
-is ready at [`docs/FIELD_VERIFICATION.md`](docs/FIELD_VERIFICATION.md)
-with an automated checker (`scripts/field-verify.ps1`, incl. scripted runs 7–10).
-
-Design notes for the next big capabilities (components/tasks, a sandboxed
-task DSL, and an opt-in update channel) are in
-[`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md). Pack,
-inspect, strip, and extract are verified on the build host,
-including two proof packs in `dist/proof/`.
 
 </details>
