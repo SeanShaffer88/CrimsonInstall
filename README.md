@@ -1,3 +1,14 @@
+# CrimsonInstall
+
+Build a small Windows setup program from a reusable template.
+
+Start with the example if you want to package your own app. This is a developer template, not an installer users need to add to Windows.
+
+[Downloads](https://github.com/SeanShaffer88/CrimsonInstall/releases)
+
+<details>
+<summary>Full guide and reference</summary>
+
 ## TL;DR
 
 CrimsonInstall is a reusable Windows installer for small tools. One
@@ -305,3 +316,5 @@ task DSL, and an opt-in update channel) are in
 [`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md). Pack,
 inspect, strip, and extract are verified on the build host,
 including two proof packs in `dist/proof/`.
+
+</details>
