@@ -14,7 +14,7 @@ Newest first.
   a border when you select them with the keyboard.
 - **Setup shows progress and Details for all users.** This view opens
   after you give Windows permission. The first Setup window shows the
-  result. If you open the app from that window, it runs as your usual user.
+  result. If you open the app there, it uses your original Windows permissions.
 
 ## [0.15.0] - 2026-12-09
 
