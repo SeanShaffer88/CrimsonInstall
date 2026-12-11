@@ -431,3 +431,160 @@ fn progress_callback_reports_files_and_bytes() {
     assert!(seen[0].contains("a.txt") && seen[0].contains("1 of 2"));
     assert!(seen[1].contains("100%"));
 }
+
+#[test]
+fn measures_large_file_before_registration_and_mirrors_log() {
+    use crimsoninstall::install::{InstallPhase, ProgressInfo};
+    use std::sync::{Arc, Mutex};
+
+    let root = tmp("measured-progress");
+    let target = root.join("target");
+    let cfg = parse_config("program_name = \"CrimsonProgressFixture\"\nexe_name = \"large.bin\"\n")
+        .expect("fixture config");
+    let large_len = (4 << 20) + 17;
+    let blob = pack_archive(&[
+        ("small.txt".into(), b"ready".to_vec()),
+        ("large.bin".into(), vec![0x41; large_len]),
+        ("empty.txt".into(), Vec::new()),
+    ]);
+    let opts = InstallOptions {
+        custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
+        ..InstallOptions::default()
+    };
+
+    let registering = AtomicBool::new(false);
+    let mut phases = Vec::new();
+    let mut phase = |phase| {
+        if phase == InstallPhase::Registering {
+            registering.store(true, Ordering::SeqCst);
+        }
+        phases.push(phase);
+    };
+    let mut seen = Vec::new();
+    let mut progress = |info: &ProgressInfo| {
+        assert!(!registering.load(Ordering::SeqCst));
+        seen.push(info.clone());
+    };
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let mut log = InstallLog::new(None).with_listener(move |line| {
+        sink.lock().unwrap().push(line.to_owned());
+    });
+
+    let mut registry = crimsoninstall::MemoryRegistry::new();
+    perform_install_full(
+        &cfg,
+        &opts,
+        &blob,
+        &root.join("local"),
+        &root.join("pf"),
+        Path::new("/nonexistent/stub.exe"),
+        InstallCtx {
+            progress: Some(&mut progress),
+            phase: Some(&mut phase),
+            registry: Some(&mut registry),
+            ..Default::default()
+        },
+        &mut log,
+    )
+    .expect("fixture install");
+
+    assert_eq!(
+        phases,
+        [
+            InstallPhase::Preparing,
+            InstallPhase::Copying,
+            InstallPhase::Registering
+        ]
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|p| p.current_file == "large.bin" && p.files_done == 1)
+            .map(|p| p.bytes_done - 5)
+            .collect::<Vec<_>>(),
+        [1 << 20, 2 << 20, 3 << 20, 4 << 20],
+    );
+    for adjacent in seen.windows(2) {
+        assert!(adjacent[0].bytes_done <= adjacent[1].bytes_done);
+        assert!(adjacent[0].files_done <= adjacent[1].files_done);
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last.bytes_done, (5 + large_len) as u64);
+    assert_eq!(last.bytes_total, last.bytes_done);
+    assert_eq!(last.files_done, 3);
+    assert_eq!(last.files_total, last.files_done);
+    assert_eq!(observed.lock().unwrap().join("\n"), log.text());
+    assert!(log.text().contains("large.bin"));
+}
+
+#[test]
+fn measured_progress_cancel_during_large_file_rolls_back() {
+    use crimsoninstall::install::{InstallPhase, ProgressInfo};
+
+    let root = tmp("measured-cancel");
+    let target = root.join("target");
+    let cfg =
+        parse_config("program_name = \"CrimsonProgressCancelFixture\"\nexe_name = \"large.bin\"\n")
+            .expect("fixture config");
+    let blob = pack_archive(&[
+        ("small.txt".into(), b"ready".to_vec()),
+        ("large.bin".into(), vec![0x41; 3 << 20]),
+    ]);
+    let opts = InstallOptions {
+        custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
+        ..InstallOptions::default()
+    };
+    let cancelled = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut progress = |info: &ProgressInfo| {
+        if info.current_file == "large.bin" {
+            assert_eq!(info.bytes_done, (1 << 20) + 5);
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        seen.push(info.clone());
+    };
+    let mut phases = Vec::new();
+    let mut phase = |phase| phases.push(phase);
+    let mut registry = crimsoninstall::MemoryRegistry::new();
+    let err = perform_install_full(
+        &cfg,
+        &opts,
+        &blob,
+        &root.join("local"),
+        &root.join("pf"),
+        Path::new("/nonexistent/stub.exe"),
+        InstallCtx {
+            cancel: Some(&cancelled),
+            progress: Some(&mut progress),
+            phase: Some(&mut phase),
+            registry: Some(&mut registry),
+            ..Default::default()
+        },
+        &mut InstallLog::new(None),
+    )
+    .expect_err("cancelled fixture");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(phases, [InstallPhase::Preparing, InstallPhase::Copying]);
+    assert_eq!(seen.len(), 2);
+    assert!(!target.join("small.txt").exists());
+    assert!(!target.join("large.bin").exists());
+    assert!(!target.join("install.json").exists());
+}
+
+#[test]
+fn percent_for_empty_files_uses_file_count() {
+    let mut info = crimsoninstall::install::ProgressInfo {
+        current_file: "a.txt".into(),
+        files_done: 1,
+        files_total: 4,
+        bytes_done: 0,
+        bytes_total: 0,
+    };
+    assert_eq!(info.percent(), 25);
+    info.files_done = 4;
+    assert_eq!(info.percent(), 100);
+}

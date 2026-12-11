@@ -2,8 +2,8 @@
 //! testable operation first; the GUI and the CLI are thin surfaces over it.
 
 use crate::{
-    build_install_plan, build_uninstall_plan, capture_association_records, classify_target,
-    compare_versions, install_json_lang, long_path_warnings, parse_install_json,
+    build_install_plan_from_entries, build_uninstall_plan, capture_association_records,
+    classify_target, compare_versions, install_json_lang, long_path_warnings, parse_install_json,
     remove_associations, space_ok, synth_association_records, unpack_archive, AssociationRecord,
     InstallPlan, InstalledRecord, InstallerConfig, RegistryStore, Scope, TargetState,
     UninstallPlan,
@@ -89,10 +89,15 @@ pub struct ProgressInfo {
 
 impl ProgressInfo {
     pub fn percent(&self) -> u32 {
-        if self.bytes_total == 0 {
+        let (done, total) = if self.bytes_total != 0 {
+            (self.bytes_done as u128, self.bytes_total as u128)
+        } else {
+            (self.files_done as u128, self.files_total as u128)
+        };
+        if total == 0 {
             return 100;
         }
-        ((self.bytes_done.saturating_mul(100)) / self.bytes_total) as u32
+        ((done.min(total) * 100) / total) as u32
     }
     pub fn describe(&self) -> String {
         format!(
@@ -103,6 +108,15 @@ impl ProgressInfo {
             self.percent()
         )
     }
+}
+
+/// Install stages without a byte total. Copying is reported separately so
+/// a GUI does not pretend that setup tasks have a measurable percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    Preparing,
+    Copying,
+    Registering,
 }
 
 /// Execution context for the full install operation.
@@ -118,6 +132,8 @@ pub struct InstallCtx<'a> {
     pub cancel: Option<&'a AtomicBool>,
     /// Progress callback (file name, counts, bytes).
     pub progress: Option<&'a mut (dyn FnMut(&ProgressInfo) + Send)>,
+    /// Optional callback for named install phases.
+    pub phase: Option<&'a mut (dyn FnMut(InstallPhase) + Send)>,
     /// Test hook invoked after each file is written (1-based count).
     pub after_file: Option<&'a (dyn Fn(usize) + Sync)>,
     /// Free space at the target, when the platform layer measured it.
@@ -220,6 +236,29 @@ pub fn extract_payload_ctx(
 ) -> io::Result<Vec<PathBuf>> {
     let entries = unpack_archive(blob)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    extract_payload_entries(
+        &entries,
+        target,
+        dry_run,
+        cancel,
+        progress,
+        after_file,
+        skip_unchanged,
+        prior,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_payload_entries(
+    entries: &[(String, Vec<u8>)],
+    target: &Path,
+    dry_run: bool,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&ProgressInfo),
+    after_file: &dyn Fn(usize),
+    skip_unchanged: SkipUnchanged,
+    prior: &mut RestoreLog,
+) -> io::Result<Vec<PathBuf>> {
     let real: Vec<&(String, Vec<u8>)> = entries
         .iter()
         .filter(|(rel, _)| !rel.starts_with(".crimson/"))
@@ -270,6 +309,15 @@ pub fn extract_payload_ctx(
                     let end = (off + CHUNK).min(data.len());
                     io::Write::write_all(&mut file, &data[off..end])?;
                     off = end;
+                    if off < data.len() {
+                        progress(&ProgressInfo {
+                            current_file: rel.clone(),
+                            files_done: idx,
+                            files_total,
+                            bytes_done: bytes_done + off as u64,
+                            bytes_total,
+                        });
+                    }
                 }
             }
             Ok((dest, false))
@@ -362,9 +410,12 @@ pub fn release_lock(dir: &Path) {
 
 /// Simple line logger: lines carry no secrets (this installer handles
 /// none) and payload contents are never logged, only names and lengths.
+type LogListener = Box<dyn FnMut(&str) + Send>;
+
 pub struct InstallLog {
     path: Option<PathBuf>,
     lines: Vec<String>,
+    listener: Option<LogListener>,
 }
 
 impl InstallLog {
@@ -372,7 +423,13 @@ impl InstallLog {
         Self {
             path,
             lines: Vec::new(),
+            listener: None,
         }
+    }
+    /// Mirror each actual log line to a GUI without reading a partial log file.
+    pub fn with_listener(mut self, listener: impl FnMut(&str) + Send + 'static) -> Self {
+        self.listener = Some(Box::new(listener));
+        self
     }
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -382,6 +439,9 @@ impl InstallLog {
     }
     pub fn line(&mut self, msg: &str) {
         self.lines.push(msg.to_string());
+        if let Some(listener) = &mut self.listener {
+            listener(msg);
+        }
         if let Some(p) = &self.path {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -467,8 +527,16 @@ pub fn perform_install_full(
     mut ctx: InstallCtx<'_>,
     log: &mut InstallLog,
 ) -> io::Result<InstallReport> {
-    let plan = build_install_plan(cfg, opts, payload_blob, local_app_data, program_files)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if let Some(phase) = &mut ctx.phase {
+        phase(InstallPhase::Preparing);
+    }
+    let as_invalid = |e: crate::ArchiveError| io::Error::new(io::ErrorKind::InvalidData, e);
+    let entries = unpack_archive(payload_blob).map_err(as_invalid)?;
+    if ctx.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, ERR_CANCELLED));
+    }
+    let plan = build_install_plan_from_entries(cfg, opts, &entries, local_app_data, program_files)
+        .map_err(as_invalid)?;
     let dir = plan.install_dir.clone();
     log.line(&format!("install dir: {}", dir.display()));
 
@@ -595,8 +663,11 @@ pub fn perform_install_full(
         }
     };
     let mut restore: RestoreLog = Vec::new();
-    let extracted = extract_payload_ctx(
-        payload_blob,
+    if let Some(phase) = &mut ctx.phase {
+        phase(InstallPhase::Copying);
+    }
+    let extracted = extract_payload_entries(
+        &entries,
         &dir,
         ctx.dry_run,
         ctx.cancel,
@@ -614,6 +685,11 @@ pub fn perform_install_full(
             return Err(e);
         }
     };
+    if !ctx.dry_run {
+        if let Some(phase) = &mut ctx.phase {
+            phase(InstallPhase::Registering);
+        }
+    }
     for f in &files {
         log.line(&format!("wrote {}", f.display()));
     }

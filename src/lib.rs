@@ -2565,6 +2565,19 @@ pub fn build_install_plan(
     local_app_data: &Path,
     program_files: &Path,
 ) -> Result<InstallPlan, ArchiveError> {
+    let entries = unpack_archive(payload_blob)?;
+    build_install_plan_from_entries(cfg, opts, &entries, local_app_data, program_files)
+}
+
+/// Use the same decoded files for planning and copying so setup does not
+/// decompress a large bundle twice before the first measured write.
+pub(crate) fn build_install_plan_from_entries(
+    cfg: &InstallerConfig,
+    opts: &install::InstallOptions,
+    entries: &[(String, Vec<u8>)],
+    local_app_data: &Path,
+    program_files: &Path,
+) -> Result<InstallPlan, ArchiveError> {
     let dir = resolve_install_dir(
         opts.scope,
         cfg.dir_name(),
@@ -2572,7 +2585,6 @@ pub fn build_install_plan(
         program_files,
         opts.custom_dir.as_deref(),
     );
-    let entries = unpack_archive(payload_blob)?;
     let payload_names: Vec<String> = entries
         .iter()
         .filter(|(rel, _)| !rel.starts_with(".crimson/"))
@@ -2582,7 +2594,7 @@ pub fn build_install_plan(
     let selected = resolve_components(cfg, opts.components.as_deref()).map_err(ArchiveError)?;
     let mut files = Vec::new();
     let mut total: u64 = 0;
-    for (rel, data) in &entries {
+    for (rel, data) in entries {
         if rel.starts_with(".crimson/") {
             continue;
         }

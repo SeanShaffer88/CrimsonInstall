@@ -145,10 +145,10 @@ installers, they might.
   the existing folder, no uninstall round-trip). Before extracting,
   it checks free disk space and, if the config sets one, the minimum
   Windows build.
-- **Progress:** files extract on a background thread with a progress
-  bar; the window stays responsive. Cancel stops the install (checked between
-  files and mid-file, in 1 MiB chunks) and removes the files this run
-  already wrote.
+- **Progress:** follow the file count and amount of data during copying.
+  Setup names other steps instead of estimating their progress. Select
+  **Details** to scroll through or copy recent messages while Setup runs.
+  **Cancel** stops copying and rolls back the changes made in this run.
 - **Done:** offers Launch, Open install folder, and View log. On
   failure it offers View log and Copy log path.
 - **Shortcuts and registration:** `.lnk` shortcuts are made with
@@ -242,7 +242,7 @@ installers, they might.
   cross-checked against Python zlib in the tests. The full reasoning
   is in `src/deflate.rs`. The archive format did not change; an
   entry that will not compress is still stored as-is.
-- **Colours:** charcoal `#1A1A1E` background, red `#ff8172`
+- **Colours:** charcoal `#1A1A1E` background, dark crimson `#951B22`
   accents. Per-Monitor DPI v2, set in the embedded manifest.
 
 ## Sample payload

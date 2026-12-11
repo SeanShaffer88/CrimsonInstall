@@ -5,6 +5,13 @@ Newest first.
 
 ## [Unreleased]
 
+- **Setup shows how much data it has processed.** The bar moves as Setup
+  copies large files. Setup names the steps it cannot measure. The bar
+  does not show completion before Setup completes its work.
+- **Select Details to see what Setup is doing.** Scroll through the
+  current messages or select text to copy it.
+- **Setup uses a dark crimson accent.** Buttons use white text and show
+  a border when you select them with the keyboard.
 - **Setup shows the result of an install for all users.** The window
   stays open until the install completes or fails.
 
