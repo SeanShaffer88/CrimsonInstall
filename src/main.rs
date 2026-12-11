@@ -6,6 +6,9 @@
 //! CrimsonInstall binary: CLI dispatch (all platforms) + Win32 GUI (Windows).
 //! The GUI is a thin surface over the operations in `install.rs`.
 
+#[cfg(windows)]
+mod setup_fonts;
+
 use crimsoninstall::cli::{self, Action, Cli};
 use crimsoninstall::config;
 use crimsoninstall::install::{perform_uninstall, InstallLog, InstallOptions};
@@ -199,6 +202,14 @@ fn run_cli(cli: &Cli) -> ExitCode {
     match cli.action {
         Action::Help => {
             println!("{}", cli::usage());
+            ExitCode::SUCCESS
+        }
+        Action::ThirdPartyNotices => {
+            println!(
+                "{}\n{}",
+                include_str!("../assets/setup-fonts/Barlow-OFL.txt"),
+                include_str!("../assets/setup-fonts/SourceSans3-OFL.md")
+            );
             ExitCode::SUCCESS
         }
         Action::Version => {
@@ -857,10 +868,10 @@ mod gui {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse,
-        FillRect, FrameRect, GetSysColor, GetSysColorBrush, InflateRect, InvalidateRect, LineTo,
-        MoveToEx, Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
-        DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
+        CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, FillRect,
+        FrameRect, GetSysColor, GetSysColorBrush, InflateRect, InvalidateRect, LineTo, MoveToEx,
+        Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
+        DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
@@ -1011,7 +1022,7 @@ mod gui {
         crimson_shade: HBRUSH,
         surface_brush: HBRUSH,
         border_brush: HBRUSH,
-        fonts: Vec<HFONT>,
+        fonts: super::setup_fonts::SetupFonts,
         install_dir: PathBuf,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_slot:
@@ -1060,10 +1071,21 @@ mod gui {
         i18n::t(&st.lang, key)
     }
 
+    unsafe fn apply_fonts(hwnd: HWND, st: &State) {
+        // Paths, application licenses, and logs can contain arbitrary scripts.
+        st.fonts.apply(
+            hwnd,
+            &st.lang,
+            high_contrast(),
+            &[ID_EDIT_PATH, ID_LIC_EDIT, ID_TRANSCRIPT],
+        );
+    }
+
     /// Set every translatable control text for `st.lang`.
     unsafe fn apply_texts(hwnd: HWND, st: &State) {
         let cfg = config::active().cfg.clone();
         let l = st.lang.as_str();
+        apply_fonts(hwnd, st);
         let set = |id: i32, text: &str| set_text(GetDlgItem(hwnd, id), text);
         let custom_title = cfg.text("window_title", l);
         if custom_title.is_empty() {
@@ -1199,6 +1221,15 @@ mod gui {
 
     unsafe fn set_font(hwnd: HWND, font: HFONT) {
         SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    }
+
+    unsafe fn select_control_font(hdc: HDC, hwnd: HWND) -> HGDIOBJ {
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        if font.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(hdc, font)
+        }
     }
 
     unsafe fn get_text(hwnd: HWND) -> String {
@@ -1389,6 +1420,7 @@ mod gui {
             }
             rc.left += glyph + 10;
         }
+        let previous_font = select_control_font(hdc, ctl);
         DrawTextW(
             hdc,
             buf.as_ptr(),
@@ -1396,6 +1428,9 @@ mod gui {
             &mut rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
+        if !previous_font.is_null() {
+            SelectObject(hdc, previous_font);
+        }
         if cd.uItemState & CDIS_FOCUS != 0 {
             let mut focus = cd.rc;
             InflateRect(&mut focus, -3, -3);
@@ -1620,28 +1655,6 @@ mod gui {
         }
     }
 
-    /// Segoe UI at `pt` points for the window's DPI (negative height = the
-    /// character height, so sizes are true point sizes at any scaling).
-    unsafe fn make_font(dpi: u32, pt: i32, weight: i32, underline: bool) -> HFONT {
-        CreateFontW(
-            // -(pt * dpi / 72): MulDiv without the extra windows-sys feature.
-            -((pt * dpi as i32) / 72),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            if underline { 1 } else { 0 },
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            w("Segoe UI").as_ptr(),
-        )
-    }
-
     unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) -> Box<State> {
         let cfg = config::active().cfg.clone();
         let bg_brush = CreateSolidBrush(BG);
@@ -1659,11 +1672,8 @@ mod gui {
                 d
             }
         };
-        let header_font = make_font(dpi, 14, 600, false);
-        let title_font = make_font(dpi, 32, 700, false);
-        let tagline_font = make_font(dpi, 11, 400, false);
-        let body_font = make_font(dpi, 12, 400, false);
-        let button_font = make_font(dpi, 15, 700, false);
+        let fonts = super::setup_fonts::SetupFonts::load(dpi);
+        let [header_font, title_font, tagline_font, body_font, button_font] = fonts.system;
         let installed = known_installs(&cfg, None);
         let mut st = Box::new(State {
             view1: Vec::new(),
@@ -1676,13 +1686,7 @@ mod gui {
             crimson_shade,
             surface_brush,
             border_brush,
-            fonts: vec![
-                header_font,
-                title_font,
-                tagline_font,
-                body_font,
-                button_font,
-            ],
+            fonts,
             install_dir: PathBuf::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -2921,6 +2925,13 @@ mod gui {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
                 0
             }
+            WM_SETTINGCHANGE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if let Some(st) = ptr.as_ref() {
+                    apply_fonts(hwnd, st);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_CTLCOLORSTATIC => {
                 if high_contrast() {
                     // Follow the system high-contrast palette instead of
@@ -3044,6 +3055,7 @@ mod gui {
                     st.border_brush
                 };
                 SetTextColor(dis.hDC, fg);
+                let previous_font = select_control_font(dis.hDC, dis.hwndItem);
                 let mut rc = dis.rcItem;
                 match id {
                     ID_CONTINUE | ID_INSTALL | ID_DONE | ID_WARN_OVERWRITE => {
@@ -3081,6 +3093,9 @@ mod gui {
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                         );
                     }
+                }
+                if !previous_font.is_null() {
+                    SelectObject(dis.hDC, previous_font);
                 }
                 if dis.itemState & ODS_FOCUS != 0 {
                     let mut focus = dis.rcItem;
@@ -3582,6 +3597,7 @@ mod gui {
                 st.local_install_running = false;
                 set_measured_bar(hwnd, Some(if wparam == 1 { 100 } else { 0 }));
                 let l = st.lang.as_str();
+                apply_fonts(hwnd, st);
                 let success = cfg.text("success_message", l);
                 let failure = cfg.text("failure_message", l);
                 match wparam {
@@ -3683,9 +3699,6 @@ mod gui {
                     DeleteObject(st.crimson_shade);
                     DeleteObject(st.surface_brush);
                     DeleteObject(st.border_brush);
-                    for f in &st.fonts {
-                        DeleteObject(*f);
-                    }
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
                 PostQuitMessage(i32::from(result));

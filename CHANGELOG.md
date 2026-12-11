@@ -5,6 +5,8 @@ Newest first.
 
 ## [Unreleased]
 
+- **Setup has new fonts.** Headings use Barlow. Options and buttons use Source Sans 3. Windows fonts remain in use for high contrast and for languages that need them.
+
 - **You can use Setup with the keyboard on every page.** Press Tab and
   Shift+Tab to move between options and buttons. Press Space to select
   or clear an option, and Enter to select a button. Use the arrow keys

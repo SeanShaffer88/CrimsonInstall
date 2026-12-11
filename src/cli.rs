@@ -15,6 +15,7 @@ pub enum Action {
     Verify,
     Help,
     Version,
+    ThirdPartyNotices,
     Update,
 }
 
@@ -130,7 +131,8 @@ Options:\n\
   --dry-run               Print the plan; change nothing\n\
   --verbose --debug --trace   More logging (debug=2, trace=3)\n\
   --help                  This text\n\
-  --version               Version\n"
+  --version               Version\n\
+  --third-party-notices   License terms for the fonts included with Setup\n"
 }
 
 pub fn parse_args(args: &[String]) -> Result<Cli, String> {
@@ -176,6 +178,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--verify" => cli.action = Action::Verify,
             "--help" | "-h" | "/?" => cli.action = Action::Help,
             "--version" | "-V" => cli.action = Action::Version,
+            "--third-party-notices" => cli.action = Action::ThirdPartyNotices,
             "--silent" => cli.silent = true,
             "--wizard-result" => cli.wizard_result = true,
             "--wizard-progress" => cli.wizard_progress = true,
