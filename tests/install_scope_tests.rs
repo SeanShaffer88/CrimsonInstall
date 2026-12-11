@@ -56,7 +56,13 @@ impl Fixture {
         };
         fs::write(
             dir.join("install.json"),
-            install_json(&self.cfg, &opts, dir, &[self.cfg.exe_name.to_string()], &[]),
+            install_json(
+                &self.cfg,
+                &opts,
+                dir,
+                std::slice::from_ref(&self.cfg.exe_name),
+                &[],
+            ),
         )
         .unwrap();
     }
