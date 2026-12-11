@@ -1347,6 +1347,7 @@ mod gui {
                 st.lang = work.lang;
                 st.log_path = work.log_path;
                 st.opt_post = work.chosen;
+                apply_texts(hwnd, st);
                 show(&st.view1, false);
                 show(&st.view_l, false);
                 start_install(hwnd, st, work.opts, work.dir, work.force);
