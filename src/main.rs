@@ -7,6 +7,8 @@
 //! The GUI is a thin surface over the operations in `install.rs`.
 
 #[cfg(windows)]
+mod setup_fonts;
+#[cfg(windows)]
 mod setup_layout;
 
 use crimsoninstall::cli::{self, Action, Cli};
@@ -202,6 +204,14 @@ fn run_cli(cli: &Cli) -> ExitCode {
     match cli.action {
         Action::Help => {
             println!("{}", cli::usage());
+            ExitCode::SUCCESS
+        }
+        Action::ThirdPartyNotices => {
+            println!(
+                "{}\n{}",
+                include_str!("../assets/setup-fonts/Barlow-OFL.txt"),
+                include_str!("../assets/setup-fonts/SourceSans3-OFL.md")
+            );
             ExitCode::SUCCESS
         }
         Action::Version => {
@@ -861,10 +871,10 @@ mod gui {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse,
-        FillRect, FrameRect, GetSysColor, GetSysColorBrush, InflateRect, InvalidateRect, LineTo,
-        MoveToEx, Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
-        DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
+        CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, FillRect,
+        FrameRect, GetSysColor, GetSysColorBrush, InflateRect, InvalidateRect, LineTo, MoveToEx,
+        Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER,
+        DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
@@ -1015,7 +1025,7 @@ mod gui {
         crimson_shade: HBRUSH,
         surface_brush: HBRUSH,
         border_brush: HBRUSH,
-        fonts: [HFONT; 5],
+        fonts: super::setup_fonts::SetupFonts,
         layout_dpi: u32,
         logical_controls: Vec<(HWND, RECT)>,
         install_dir: PathBuf,
@@ -1155,10 +1165,21 @@ mod gui {
         i18n::t(&st.lang, key)
     }
 
+    unsafe fn apply_fonts(hwnd: HWND, st: &State) {
+        // Paths, application licenses, and logs can contain arbitrary scripts.
+        st.fonts.apply(
+            hwnd,
+            &st.lang,
+            high_contrast(),
+            &[ID_EDIT_PATH, ID_LIC_EDIT, ID_TRANSCRIPT],
+        );
+    }
+
     /// Set every translatable control text for `st.lang`.
     unsafe fn apply_texts(hwnd: HWND, st: &State) {
         let cfg = config::active().cfg.clone();
         let l = st.lang.as_str();
+        apply_fonts(hwnd, st);
         let set = |id: i32, text: &str| set_text(GetDlgItem(hwnd, id), text);
         let custom_title = cfg.text("window_title", l);
         if custom_title.is_empty() {
@@ -1294,6 +1315,15 @@ mod gui {
 
     unsafe fn set_font(hwnd: HWND, font: HFONT) {
         SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    }
+
+    unsafe fn select_control_font(hdc: HDC, hwnd: HWND) -> HGDIOBJ {
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        if font.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(hdc, font)
+        }
     }
 
     unsafe fn get_text(hwnd: HWND) -> String {
@@ -1491,6 +1521,7 @@ mod gui {
             }
             rc.left += glyph + scale(10, st.layout_dpi);
         }
+        let previous_font = select_control_font(hdc, ctl);
         DrawTextW(
             hdc,
             buf.as_ptr(),
@@ -1498,6 +1529,9 @@ mod gui {
             &mut rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
+        if !previous_font.is_null() {
+            SelectObject(hdc, previous_font);
+        }
         if cd.uItemState & CDIS_FOCUS != 0 {
             let mut focus = cd.rc;
             InflateRect(&mut focus, -3, -3);
@@ -1723,38 +1757,6 @@ mod gui {
         }
     }
 
-    /// Segoe UI at `pt` points for the window's DPI (negative height = the
-    /// character height, so sizes are true point sizes at any scaling).
-    unsafe fn make_font(dpi: u32, pt: i32, weight: i32, underline: bool) -> HFONT {
-        CreateFontW(
-            // -(pt * dpi / 72): MulDiv without the extra windows-sys feature.
-            -((pt * dpi as i32) / 72),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            if underline { 1 } else { 0 },
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            w("Segoe UI").as_ptr(),
-        )
-    }
-
-    unsafe fn make_fonts(dpi: u32) -> [HFONT; 5] {
-        [
-            make_font(dpi, 14, 600, false),
-            make_font(dpi, 32, 700, false),
-            make_font(dpi, 11, 400, false),
-            make_font(dpi, 12, 400, false),
-            make_font(dpi, 15, 700, false),
-        ]
-    }
-
     unsafe fn relayout(hwnd: HWND, dpi: u32, suggested: Option<RECT>) {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         let Some(st) = ptr.as_mut() else { return };
@@ -1765,17 +1767,9 @@ mod gui {
         let (effective, bounds) = setup_layout::placement(current, suggested, dpi);
         let position = SWP_NOZORDER | SWP_NOACTIVATE;
         if effective != st.layout_dpi {
-            let next = make_fonts(effective);
-            let old = st.fonts;
             st.layout_dpi = effective;
-            st.fonts = next;
+            st.fonts.rescale(effective, &st.logical_controls);
             for &(child, rect) in &st.logical_controls {
-                let assigned = SendMessageW(child, WM_GETFONT, 0, 0) as HFONT;
-                if !assigned.is_null() {
-                    if let Some(role) = old.iter().position(|&font| font == assigned) {
-                        SendMessageW(child, WM_SETFONT, next[role] as WPARAM, 0);
-                    }
-                }
                 SetWindowPos(
                     child,
                     std::ptr::null_mut(),
@@ -1785,9 +1779,6 @@ mod gui {
                     scale(rect.bottom - rect.top, effective),
                     position,
                 );
-            }
-            for font in old {
-                DeleteObject(font);
             }
         }
         SetWindowPos(
@@ -1811,8 +1802,8 @@ mod gui {
         let border_brush = CreateSolidBrush(GRAY);
         // v0.1.1: all text ~+35% over v0.1.0 (title was ~22pt effective,
         // everything else the ~9pt DEFAULT_GUI_FONT).
-        let fonts = make_fonts(BASE_DPI);
-        let [header_font, title_font, tagline_font, body_font, button_font] = fonts;
+        let fonts = super::setup_fonts::SetupFonts::load(BASE_DPI);
+        let [header_font, title_font, tagline_font, body_font, button_font] = fonts.system;
         let installed = known_installs(&cfg, None);
         let mut st = Box::new(State {
             view1: Vec::new(),
@@ -3067,6 +3058,13 @@ mod gui {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
                 0
             }
+            WM_SETTINGCHANGE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                if let Some(st) = ptr.as_ref() {
+                    apply_fonts(hwnd, st);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DPICHANGED => {
                 let suggested = (lparam as *const RECT).as_ref().copied();
                 relayout(hwnd, (wparam & 0xffff) as u32, suggested);
@@ -3195,6 +3193,7 @@ mod gui {
                     st.border_brush
                 };
                 SetTextColor(dis.hDC, fg);
+                let previous_font = select_control_font(dis.hDC, dis.hwndItem);
                 let mut rc = dis.rcItem;
                 match id {
                     ID_CONTINUE | ID_INSTALL | ID_DONE | ID_WARN_OVERWRITE => {
@@ -3231,6 +3230,9 @@ mod gui {
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                         );
                     }
+                }
+                if !previous_font.is_null() {
+                    SelectObject(dis.hDC, previous_font);
                 }
                 if dis.itemState & ODS_FOCUS != 0 {
                     let mut focus = dis.rcItem;
@@ -3732,6 +3734,7 @@ mod gui {
                 st.local_install_running = false;
                 set_measured_bar(hwnd, Some(if wparam == 1 { 100 } else { 0 }));
                 let l = st.lang.as_str();
+                apply_fonts(hwnd, st);
                 let success = cfg.text("success_message", l);
                 let failure = cfg.text("failure_message", l);
                 match wparam {
@@ -3833,9 +3836,6 @@ mod gui {
                     DeleteObject(st.crimson_shade);
                     DeleteObject(st.surface_brush);
                     DeleteObject(st.border_brush);
-                    for f in &st.fonts {
-                        DeleteObject(*f);
-                    }
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
                 PostQuitMessage(i32::from(result));
