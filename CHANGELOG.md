@@ -12,8 +12,9 @@ Newest first.
   current messages or select text to copy it.
 - **Setup uses a dark crimson accent.** Buttons use white text and show
   a border when you select them with the keyboard.
-- **Setup shows the result of an install for all users.** The window
-  stays open until the install completes or fails.
+- **Setup shows progress and Details for all users.** This view opens
+  after you give Windows permission. The first Setup window shows the
+  result. If you open the app there, it uses your original Windows permissions.
 
 - **Setup updates the copy you already have.** It shows the installed
   version and folder. To change who can use the app, uninstall the
