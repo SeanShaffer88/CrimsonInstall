@@ -243,7 +243,7 @@ for steps 1–2.
 the extra parameters documented in the script header: `-OldInstaller`/
 `-NewInstaller` for Run 7, `-Components` for Run 8.)
 
-## Run 12 — keyboard and screen reader (either account; v0.15.1+)
+## Run 12 — keyboard and screen reader (either account; v0.16.0+)
 
 1. Open the installer and don't use the mouse. Press Tab and Shift+Tab
    on each page. **Expected:** focus moves through every visible button,
@@ -260,6 +260,16 @@ the extra parameters documented in the script header: `-OldInstaller`/
    you press Space.
 
 
+## Run 13 - display scale and fonts (v0.16.0+)
+
+1. In a disposable Windows test session, open Setup at 100%, 150% and
+   200%. Check Welcome, License, Options and the progress view. The text
+   and buttons must remain visible, including on a 1080p display at 200%.
+2. Move Setup between screens with different scale settings. The app
+   should preserve its folder, check boxes, current page and keyboard focus.
+3. Compare English and German with a non-Latin language and high contrast.
+   Check that the displayed folder and license still show mixed-script text.
+
 | Date | Windows build | Installer version | Run | Result | Notes |
 |---|---|---|---|---|---|
 | | | | 1 — per-user install | | |
@@ -274,6 +284,7 @@ the extra parameters documented in the script header: `-OldInstaller`/
 | | | | 10 — update channel | | |
 | | | | 11 — reliability features | | |
 | | | | 12 — keyboard and screen reader | | |
+| | | | 13 - display scale and fonts | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.

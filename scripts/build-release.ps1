@@ -39,7 +39,7 @@ Copy-Item $setup (Join-Path $dist $demoName) -Force
 $stage = Join-Path $env:TEMP 'crimsoninstall-portable'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
-foreach ($item in 'src','payload','assets','docs','scripts','examples','.github','installer.toml','license.txt','LICENSE','Cargo.toml','Cargo.lock','build.rs','README.md','FEATURES.md','CHANGELOG.md','QUALITY.md','AGENTS.md','.project-tier') {
+foreach ($item in 'src','payload','assets','docs','scripts','examples','.github','.cargo','installer.toml','license.txt','LICENSE','Cargo.toml','Cargo.lock','build.rs','README.md','FEATURES.md','CHANGELOG.md','QUALITY.md','AGENTS.md','.project-tier') {
     $srcPath = Join-Path $root $item
     if (Test-Path $srcPath) { Copy-Item $srcPath (Join-Path $stage $item) -Recurse -Force }
 }

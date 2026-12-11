@@ -5,37 +5,20 @@ Newest first.
 
 ## [Unreleased]
 
-- **Setup has new fonts.** Headings use Barlow. Options and buttons use Source Sans 3. Windows fonts remain in use for high contrast and for languages that need them.
-- **Setup text fits at higher display scales.** The window, text, and buttons grow together. Setup adjusts when you move it to another screen and keeps its controls in view.
+## [0.16.0] - 2026-12-11
 
-- **You can use Setup with the keyboard on every page.** Press Tab and
-  Shift+Tab to move between options and buttons. Press Space to select
-  or clear an option, and Enter to select a button. Use the arrow keys
-  to choose who the app is for. Before this fix the keyboard worked only
-  on the progress page.
-- **Screen readers now announce options as check boxes and radio
-  buttons, and say whether each one is selected.** Before this fix they
-  read every option as a button with no state. Options look the same.
-- **Component options now show a check box.** Before this fix they
-  looked like plain buttons and did not show whether they were selected.
-- **A post-install step that Setup already found is shown as
-  unavailable.** It is a statement, not a choice, so it is skipped when
-  you press Tab.
-
-- **Setup shows how much data it has processed.** The bar moves as Setup
-  copies large files. Setup names the steps it cannot measure. The bar
-  does not show completion before Setup completes its work.
-- **Select Details to see what Setup is doing.** Scroll through the
-  current messages or select text to copy it.
-- **Setup uses a dark crimson accent.** Buttons use white text and show
-  a border when you select them with the keyboard.
-- **Setup shows progress and Details for all users.** This view opens
-  after you give Windows permission. The first Setup window shows the
-  result. If you open the app there, it uses your original Windows permissions.
-
-- **Setup updates the copy you already have.** It shows the installed
-  version and folder. To change who can use the app, uninstall the
+- Setup keeps text and buttons in view at higher display scales. The
+  layout adjusts when you move Setup to a screen with a different scale.
+- Setup uses a dark crimson accent and new fonts. It uses Windows
+  fonts for high contrast and for languages that need them.
+- The progress bar moves as Setup copies files. Select **Details** to
+  see what Setup is doing. Both install options show progress.
+- Setup finds the copy you already have and shows **Update**. To
+  switch between an install for you and one for all users, remove the
   current copy first. Setup does not move app data.
+- You can use the keyboard on all pages. Screen readers identify check
+  boxes and radio buttons and tell you which options are selected.
+- Run `--third-party-notices` to read the font licenses.
 
 ## [0.15.0] - 2026-12-09
 

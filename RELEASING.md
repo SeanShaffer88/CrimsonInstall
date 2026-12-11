@@ -52,6 +52,12 @@ with the assets listed in AGENTS.md ("Release shape").
 
 ## 5. Verify the release
 
+The release workflow checks each Windows Setup file's architecture, app
+icon, version resource, and Per-Monitor V2 manifest before staging it.
+The ARM64 gate uses the Windows SDK resource compiler in the MSVC
+environment. A successful compile without these resources does not
+qualify for the release.
+
 - `gh release view vX.Y.Z` (or the Releases page): all expected assets
   present — `*-x64-Setup.exe`, `*-arm64-Setup.exe` (when the arm64 job
   succeeded), `*-Portable.zip`, `*-x64-linux.tar.gz`, `SHA256SUMS.txt`.

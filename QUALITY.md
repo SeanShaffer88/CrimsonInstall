@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.14.0
+# QUALITY.md — CrimsonInstall v0.16.0
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -35,6 +35,20 @@ Unverified; nothing here inflates past the evidence.
 | UAC elevation flow | Verified | Live prompt/accept observed in SEAN's field verification: system-scope install from a non-elevated process relaunches elevated and completes |
 | Uninstall on a real PC (incl. self-delete scheduling) | Verified | Field-observed in SEAN's verification run: registry/shortcut removal and the reboot-scheduled self-delete behaved as designed |
 | `--version` prints the installer version (`crimsoninstall 0.10.1` from Cargo.toml), not the embedded demo project version | Verified | Host run of the built binary |
+
+## v0.16.0 verification
+
+- **Display scaling and fonts: Partially Verified.** Native Windows tests replay
+  150%, 200%, and 100% scale changes on a hidden wizard and check text, control
+  size, and selected options. Windows tests also check the three font faces,
+  changes between languages, and system-font fallback. Run 13 covers the
+  remaining physical mixed-DPI test.
+- **All-users progress: Verified in a Windows 11 VM on the progress-change
+  revision.** Permission acceptance and refusal, Details, the final result,
+  and launching the app without elevation were checked. This is not an
+  all-users execution test of the final release file.
+- **Screen-reader behavior: Partially Verified.** Setup uses the Windows check
+  box and radio button roles. A live Narrator walkthrough is Run 12.
 
 ## v0.9.0–v0.10.1 delta
 
@@ -102,7 +116,7 @@ committed for the gnullvm test run — it was provided purely via environment va
 - Runs 7–10 automation in `scripts/field-verify.ps1` (`-Runs` + `-OldInstaller`/`-NewInstaller`/`-Components`/`-UpdateManifest`): written, syntax-balanced; run on a real PC during the next field pass.
 - `RELEASING.md`: release checklist incl. the tag delete+re-push gotcha.
 
-## Unreleased delta — keyboard and screen reader
+## v0.16.0 delta — keyboard and screen reader
 
 - Keyboard on every page (dialog-manager Tab / Shift+Tab, arrow keys
   between the scope radios, Space, Enter on the focused button): Partially

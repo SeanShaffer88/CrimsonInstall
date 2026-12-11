@@ -250,6 +250,7 @@ fn main() {
     println!("cargo:rerun-if-changed=payload");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RC");
 
     let toml_text = fs::read_to_string(root.join("installer.toml")).unwrap_or_default();
     let (cfg, extra_shortcuts, file_associations, context_verbs) = parse_toml_full(&toml_text);
@@ -510,6 +511,22 @@ fn embed_windows_resources(
     let rc_path = out_dir.join("resources.rc");
     if fs::write(&rc_path, rc).is_err() {
         return;
+    }
+    // The Windows SDK writes an architecture-neutral .res. This also
+    // works when x64 rc.exe builds resources for an ARM64 MSVC installer.
+    if cfg!(windows) && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let res = out_dir.join("resources.res");
+        let rc = env::var_os("RC").unwrap_or_else(|| "rc.exe".into());
+        let status = std::process::Command::new(rc)
+            .args(["/nologo", "/fo"])
+            .arg(&res)
+            .arg(&rc_path)
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            println!("cargo:rustc-link-arg-bin=crimsoninstall=/MANIFEST:NO");
+            println!("cargo:rustc-link-arg-bin=crimsoninstall={}", res.display());
+            return;
+        }
     }
     let obj = out_dir.join("resources.o");
     // Pick a windres that emits COFF for the target arch. On Windows the
