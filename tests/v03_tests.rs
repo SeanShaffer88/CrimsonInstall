@@ -449,6 +449,8 @@ fn measures_large_file_before_registration_and_mirrors_log() {
     ]);
     let opts = InstallOptions {
         custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
 
@@ -532,6 +534,8 @@ fn measured_progress_cancel_during_large_file_rolls_back() {
     ]);
     let opts = InstallOptions {
         custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let cancelled = AtomicBool::new(false);
