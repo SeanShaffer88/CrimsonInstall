@@ -5,6 +5,14 @@ Newest first.
 
 ## [Unreleased]
 
+- **Setup shows how much data it has processed.** The bar moves as Setup
+  copies large files. Setup names the steps it cannot measure. The bar
+  does not show completion before Setup completes its work.
+- **Select Details to see what Setup is doing.** Scroll through the
+  current messages or select text to copy it.
+- **Setup uses a dark crimson accent.** Buttons use white text and show
+  a border when you select them with the keyboard.
+
 ## [0.15.0] - 2026-12-09
 
 - **Uninstall tasks now run.** The `Uninstall.exe` copy placed at

@@ -802,30 +802,34 @@ mod gui {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, FillRect,
-        FrameRect, GetSysColor, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, Rectangle,
-        SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DT_CENTER, DT_LEFT,
-        DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
+        CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, Ellipse,
+        FillRect, FrameRect, GetSysColor, GetSysColorBrush, InflateRect, InvalidateRect, LineTo,
+        MoveToEx, Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+        DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, PS_SOLID, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
-        InitCommonControlsEx, DRAWITEMSTRUCT, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, PBM_SETPOS,
-        PROGRESS_CLASSW,
+        InitCommonControlsEx, SetWindowTheme, DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL,
+        EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX,
+        ODS_FOCUS, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETMARQUEE, PBM_SETPOS, PBS_MARQUEE,
+        PBS_SMOOTH, PROGRESS_CLASSW,
     };
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_TAB};
     use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const BG: u32 = 0x001E1A1A; // COLORREF 0x00BBGGRR for #1A1A1E
-    const CRIMSON: u32 = 0x007281FF; // COLORREF 0x00BBGGRR for #ff8172
+    const CRIMSON: u32 = 0x00221B95; // COLORREF 0x00BBGGRR for #951B22
+    const CRIMSON_SHADE: u32 = 0x00120D4B; // #4B0D12, flat lower lip
     const WHITE: u32 = 0x00FFFFFF;
     const GRAY: u32 = 0x00B8B3AD;
     const SURFACE: u32 = 0x002E2A2A; // #2A2A2E, plain-button fill
     const WM_APP_PROGRESS: u32 = WM_APP + 10;
     const WM_APP_DONE: u32 = WM_APP + 11;
-    /// Files are in; post-install steps are running.
+    /// A named, unmeasured stage has started.
     const WM_APP_STAGE: u32 = WM_APP + 12;
 
     const SS_CENTER: u32 = 0x0001;
@@ -861,6 +865,59 @@ mod gui {
     const ID_OPEN_FOLDER: i32 = 306;
     const ID_VIEW_LOG: i32 = 307;
     const ID_COPY_LOG: i32 = 308;
+    const ID_DETAILS: i32 = 309;
+    const ID_TRANSCRIPT: i32 = 310;
+    const DETAILS_TIMER: usize = 1;
+    const TRANSCRIPT_LINES: usize = 160;
+
+    #[derive(Default)]
+    struct Transcript {
+        lines: std::collections::VecDeque<String>,
+        discarded: usize,
+    }
+
+    impl Transcript {
+        fn add(&mut self, line: &str) {
+            if self.lines.len() == TRANSCRIPT_LINES {
+                if let Some(oldest) = self.lines.pop_front() {
+                    self.discarded += oldest.encode_utf16().count() + 2;
+                }
+            }
+            self.lines.push_back(
+                line.chars()
+                    .take(420)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect(),
+            );
+        }
+
+        fn snapshot(&self) -> String {
+            self.lines
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn transcript_remains_bounded_and_preserves_copyable_lines() {
+        let mut log = Transcript::default();
+        log.add("old 🧊");
+        for n in 0..TRANSCRIPT_LINES {
+            log.add(&format!("line\0\n{n}"));
+        }
+        assert_eq!(log.discarded, "old 🧊".encode_utf16().count() + 2);
+        assert_eq!(log.lines.len(), TRANSCRIPT_LINES);
+        let rendered = log.snapshot();
+        assert!(rendered.starts_with("line  0\r\nline  1"));
+        assert!(rendered.ends_with(&format!("line  {}", TRANSCRIPT_LINES - 1)));
+        assert!(!rendered.contains('\0'));
+        log.add(&"x".repeat(1000));
+        assert_eq!(log.lines.back().unwrap().len(), 420);
+    }
+
     const ID_ASSOC: i32 = 211;
     const ID_VERBS: i32 = 212;
     const ID_WARN_TEXT: i32 = 500;
@@ -882,6 +939,7 @@ mod gui {
         view_w: Vec<HWND>,
         bg_brush: HBRUSH,
         crimson_brush: HBRUSH,
+        crimson_shade: HBRUSH,
         surface_brush: HBRUSH,
         border_brush: HBRUSH,
         fonts: Vec<HFONT>,
@@ -889,8 +947,11 @@ mod gui {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_slot:
             std::sync::Arc<std::sync::Mutex<Option<crimsoninstall::install::ProgressInfo>>>,
-        /// When the current install started (for the progress ETA).
-        install_started: Option<std::time::Instant>,
+        transcript: std::sync::Arc<std::sync::Mutex<Transcript>>,
+        rendered_transcript: String,
+        rendered_discarded: usize,
+        details_open: bool,
+        local_install_running: bool,
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
         // Check/radio state lives here, not in the controls. The
@@ -976,6 +1037,17 @@ mod gui {
         set(ID_LAUNCH, tr(st, "launch"));
         set(ID_OPEN_FOLDER, tr(st, "openFolder"));
         set(ID_VIEW_LOG, tr(st, "viewLog"));
+        set(
+            ID_DETAILS,
+            tr(
+                st,
+                if st.details_open {
+                    "hideDetails"
+                } else {
+                    "details"
+                },
+            ),
+        );
         set(ID_COPY_LOG, tr(st, "copyLog"));
         set(ID_DONE, tr(st, "close"));
         set(ID_WARN_OVERWRITE, tr(st, "overwrite"));
@@ -1221,6 +1293,13 @@ mod gui {
             UpdateWindow(hwnd);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_KEYDOWN
+                    && msg.wParam == VK_TAB as WPARAM
+                    && IsWindowVisible(GetDlgItem(hwnd, ID_DETAILS)) != 0
+                    && IsDialogMessageW(hwnd, &msg) != 0
+                {
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1254,6 +1333,7 @@ mod gui {
         let cfg = config::active().cfg.clone();
         let bg_brush = CreateSolidBrush(BG);
         let crimson_brush = CreateSolidBrush(CRIMSON);
+        let crimson_shade = CreateSolidBrush(CRIMSON_SHADE);
         let surface_brush = CreateSolidBrush(SURFACE);
         let border_brush = CreateSolidBrush(GRAY);
         // v0.1.1: all text ~+35% over v0.1.0 (title was ~22pt effective,
@@ -1279,6 +1359,7 @@ mod gui {
             view_w: Vec::new(),
             bg_brush,
             crimson_brush,
+            crimson_shade,
             surface_brush,
             border_brush,
             fonts: vec![
@@ -1291,7 +1372,11 @@ mod gui {
             install_dir: PathBuf::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            install_started: None,
+            transcript: Default::default(),
+            rendered_transcript: String::new(),
+            rendered_discarded: 0,
+            details_open: false,
+            local_install_running: false,
             pending_opts: None,
             log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
             // Checkbox defaults come from installer.toml `default_*`
@@ -1825,7 +1910,7 @@ mod gui {
             0,
             PROGRESS_CLASSW,
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
             70,
             156,
             400,
@@ -1835,28 +1920,66 @@ mod gui {
             hinst,
             std::ptr::null(),
         );
+        if !high_contrast() {
+            // A themed progress control ignores the application bar color.
+            let no_theme = w("");
+            SetWindowTheme(progress, no_theme.as_ptr(), no_theme.as_ptr());
+            SendMessageW(progress, PBM_SETBARCOLOR, 0, CRIMSON as LPARAM);
+            SendMessageW(progress, PBM_SETBKCOLOR, 0, GRAY as LPARAM);
+        }
+        let details = make_control(
+            hwnd,
+            "BUTTON",
+            "&Details",
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            70,
+            187,
+            186,
+            36,
+            ID_DETAILS,
+            hinst,
+        );
+        set_font(details, body_font);
         let cancel = make_control(
             hwnd,
             "BUTTON",
             "Cancel",
-            BS_OWNERDRAW as u32,
-            205,
-            196,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            340,
+            187,
             130,
-            40,
+            36,
             ID_CANCEL,
             hinst,
         );
         set_font(cancel, body_font);
+        let transcript = make_control(
+            hwnd,
+            "EDIT",
+            "",
+            ES_MULTILINE as u32
+                | ES_READONLY as u32
+                | ES_AUTOVSCROLL as u32
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | WS_BORDER,
+            28,
+            232,
+            484,
+            98,
+            ID_TRANSCRIPT,
+            hinst,
+        );
+        set_font(transcript, body_font);
         let launch = make_control(
             hwnd,
             "BUTTON",
             "Launch now",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             30,
-            252,
+            338,
             150,
-            46,
+            38,
             ID_LAUNCH,
             hinst,
         );
@@ -1865,11 +1988,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Open install folder",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             190,
-            252,
+            338,
             170,
-            46,
+            38,
             ID_OPEN_FOLDER,
             hinst,
         );
@@ -1878,11 +2001,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "View log",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             370,
-            252,
+            338,
             140,
-            46,
+            38,
             ID_VIEW_LOG,
             hinst,
         );
@@ -1891,11 +2014,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Copy log path",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             190,
-            252,
+            338,
             170,
-            46,
+            38,
             ID_COPY_LOG,
             hinst,
         );
@@ -1904,11 +2027,11 @@ mod gui {
             hwnd,
             "BUTTON",
             "Close",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             160,
-            322,
+            382,
             220,
-            50,
+            40,
             ID_DONE,
             hinst,
         );
@@ -1917,7 +2040,9 @@ mod gui {
             status,
             detail,
             progress,
+            details,
             cancel,
+            transcript,
             launch,
             open_folder,
             view_log,
@@ -2025,15 +2150,107 @@ mod gui {
         )
     }
 
+    unsafe fn set_measured_bar(hwnd: HWND, percent: Option<u32>) {
+        let bar = GetDlgItem(hwnd, ID_PROGRESS);
+        let style = GetWindowLongPtrW(bar, GWL_STYLE);
+        if let Some(value) = percent {
+            if style & PBS_MARQUEE as isize != 0 {
+                SendMessageW(bar, PBM_SETMARQUEE, 0, 0);
+                SetWindowLongPtrW(bar, GWL_STYLE, style & !(PBS_MARQUEE as isize));
+            }
+            SendMessageW(bar, PBM_SETPOS, value as WPARAM, 0);
+        } else if style & PBS_MARQUEE as isize == 0 {
+            // Honor Windows' animation setting. The phase remains visible
+            // as text when the user does not want an indeterminate animation.
+            let mut animate: i32 = 0;
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut animate as *mut i32).cast(),
+                0,
+            );
+            if animate != 0 {
+                SetWindowLongPtrW(bar, GWL_STYLE, style | PBS_MARQUEE as isize);
+                SendMessageW(bar, PBM_SETMARQUEE, 1, 55);
+            } else {
+                SendMessageW(bar, PBM_SETPOS, 0, 0);
+            }
+        }
+    }
+
+    unsafe fn refresh_details(hwnd: HWND, st: &mut State) -> bool {
+        if !st.details_open {
+            return true;
+        }
+        let (text, discarded) = if let Ok(log) = st.transcript.lock() {
+            (log.snapshot(), log.discarded)
+        } else {
+            return true;
+        };
+        if text == st.rendered_transcript && discarded == st.rendered_discarded {
+            return true;
+        }
+        let edit = GetDlgItem(hwnd, ID_TRANSCRIPT);
+        let mut selection_start = 0u32;
+        let mut selection_end = 0u32;
+        SendMessageW(
+            edit,
+            EM_GETSEL,
+            (&mut selection_start as *mut u32) as WPARAM,
+            (&mut selection_end as *mut u32) as LPARAM,
+        );
+        // Do not cut a selected line out while the user is copying it.
+        if selection_start != selection_end {
+            return false;
+        }
+        let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let mut scroll: SCROLLINFO = std::mem::zeroed();
+        scroll.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+        scroll.fMask = SIF_PAGE | SIF_RANGE | SIF_POS;
+        let follow = GetScrollInfo(edit, SB_VERT, &mut scroll) == 0
+            || scroll.nPos + scroll.nPage as i32 >= scroll.nMax;
+        let removed = discarded.saturating_sub(st.rendered_discarded);
+        let removed_lines = st
+            .rendered_transcript
+            .split_inclusive("\r\n")
+            .scan(0, |count, l| {
+                *count += l.encode_utf16().count();
+                (*count <= removed).then_some(())
+            })
+            .count() as isize;
+        set_text(edit, &text);
+        if follow {
+            let end = GetWindowTextLengthW(edit) as usize;
+            SendMessageW(edit, EM_SETSEL, end, end as LPARAM);
+            SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+        } else {
+            let pos = (selection_start as usize).saturating_sub(removed);
+            SendMessageW(edit, EM_SETSEL, pos, pos as LPARAM);
+            let offset = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+            SendMessageW(
+                edit,
+                EM_LINESCROLL,
+                0,
+                (first - removed_lines).max(0) - offset,
+            );
+        }
+        st.rendered_discarded = discarded;
+        st.rendered_transcript = text;
+        true
+    }
+
     /// Show only the result buttons relevant to `mode`:
     /// 1 = success, 0 = failure, 2 = cancelled, 3 = installed but a
     /// post-install step failed.
-    unsafe fn show_result(hwnd: HWND, mode: usize) {
+    unsafe fn show_result(hwnd: HWND, mode: usize, details_open: bool) {
         let vis = |id: i32, v: bool| {
             ShowWindow(GetDlgItem(hwnd, id), if v { SW_SHOW } else { SW_HIDE });
         };
         let installed = mode == 1 || mode == 3;
         vis(ID_CANCEL, false);
+        vis(ID_PROGRESS, mode == 1);
+        // The transcript is optional, including on the result page.
+        vis(ID_TRANSCRIPT, details_open);
         vis(ID_LAUNCH, installed);
         vis(ID_OPEN_FOLDER, installed);
         vis(ID_COPY_LOG, !installed);
@@ -2058,39 +2275,87 @@ mod gui {
         show(&st.view2, false);
         show(&st.view_w, false);
         show(&st.view3, true);
+        st.local_install_running = true;
+        st.details_open = false;
+        st.rendered_transcript.clear();
+        st.rendered_discarded = 0;
+        if let Ok(mut log) = st.transcript.lock() {
+            *log = Transcript::default();
+        }
+        set_text(GetDlgItem(hwnd, ID_TRANSCRIPT), "");
+        set_text(GetDlgItem(hwnd, ID_DETAILS), tr(st, "details"));
+        ShowWindow(GetDlgItem(hwnd, ID_TRANSCRIPT), SW_HIDE);
+        SetFocus(GetDlgItem(hwnd, ID_DETAILS));
+        set_measured_bar(hwnd, None);
         ShowWindow(GetDlgItem(hwnd, ID_CANCEL), SW_SHOW);
         ShowWindow(GetDlgItem(hwnd, ID_LAUNCH), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_OPEN_FOLDER), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_COPY_LOG), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_VIEW_LOG), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_DONE), SW_HIDE);
-        set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "installing"));
+        set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "preparing"));
         set_text(GetDlgItem(hwnd, ID_DETAIL), "");
         let lang = st.lang.clone();
         let chosen = st.opt_post.clone();
         let cancel = st.cancel.clone();
         let slot = st.progress_slot.clone();
         let log_path = st.log_path.clone();
+        let transcript = st.transcript.clone();
         let hwnd_val = hwnd as isize;
         std::thread::spawn(move || {
             let target = hwnd_val as HWND;
             let cfg2 = config::active().cfg.clone();
             let (local, pf) = base_dirs();
-            let mut log = InstallLog::new(Some(log_path));
+            let log_view = transcript.clone();
+            let mut log = InstallLog::new(Some(log_path)).with_listener(move |line| {
+                if let Ok(mut log) = log_view.lock() {
+                    log.add(line);
+                }
+            });
             let free_space = win::free_space(&dir);
             let slot2 = slot.clone();
+            let phase_lang = lang.clone();
+            let copying_lang = lang.clone();
+            let phase_view = transcript.clone();
+            const STAGE_PREPARING: WPARAM = 1;
+            const STAGE_COPYING: WPARAM = 2;
+            const STAGE_REGISTERING: WPARAM = 3;
+            let mut phase = move |phase: crimsoninstall::install::InstallPhase| {
+                use crimsoninstall::install::InstallPhase;
+                let (state, name) = match phase {
+                    InstallPhase::Preparing => (STAGE_PREPARING, "preparing"),
+                    InstallPhase::Copying => (STAGE_COPYING, "copying"),
+                    InstallPhase::Registering => (STAGE_REGISTERING, "registering"),
+                };
+                if let Ok(mut log) = phase_view.lock() {
+                    log.add(i18n::t(&phase_lang, name));
+                }
+                PostMessageW(hwnd_val as HWND, WM_APP_STAGE, state, 0);
+            };
+            let mut last_emit: Option<std::time::Instant> = None;
+            let mut last_file = String::new();
             let mut progress = move |info: &crimsoninstall::install::ProgressInfo| {
-                let pct = info.percent();
+                if last_file != info.current_file {
+                    last_file.clone_from(&info.current_file);
+                    if let Ok(mut transcript) = transcript.lock() {
+                        transcript.add(&i18n::f(&copying_lang, "processingFile", &[&last_file]));
+                    }
+                }
                 if let Ok(mut s) = slot2.lock() {
                     *s = Some(info.clone());
                 }
-                PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, pct as WPARAM, 0);
+                let now = std::time::Instant::now();
+                if last_emit.is_none_or(|last| now.duration_since(last).as_millis() >= 75) {
+                    last_emit = Some(now);
+                    PostMessageW(hwnd_val as HWND, WM_APP_PROGRESS, 0, 0);
+                }
             };
             let ctx = crimsoninstall::install::InstallCtx {
                 dry_run: false,
                 force,
                 cancel: Some(&cancel),
                 progress: Some(&mut progress),
+                phase: Some(&mut phase),
                 free_space,
                 language: Some(lang.clone()),
                 ..Default::default()
@@ -2108,10 +2373,10 @@ mod gui {
             );
             match result {
                 Ok(report) => {
-                    PostMessageW(target, WM_APP_PROGRESS, 100, 0);
                     let failures = if cfg2.post_install.is_empty() {
                         Vec::new()
                     } else {
+                        log.line(i18n::t(&lang, "finishing"));
                         PostMessageW(target, WM_APP_STAGE, 0, 0);
                         crimsoninstall::install::run_post_install(
                             &cfg2,
@@ -2125,6 +2390,10 @@ mod gui {
                         )
                     };
                     let mode = if failures.is_empty() { 1 } else { 3 };
+                    log.line(i18n::t(
+                        &lang,
+                        if mode == 1 { "complete" } else { "stepsFailed" },
+                    ));
                     PostMessageW(target, WM_APP_DONE, mode, 0);
                 }
                 Err(e) => {
@@ -2174,8 +2443,13 @@ mod gui {
                 }
                 let st = &*ptr;
                 let hdc = wparam as *mut c_void as *mut _;
-                SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, WHITE);
+                if lparam as HWND == GetDlgItem(hwnd, ID_TRANSCRIPT) {
+                    SetBkMode(hdc, 2); // Read-only edit controls use WM_CTLCOLORSTATIC.
+                    SetBkColor(hdc, SURFACE);
+                    return st.surface_brush as LRESULT;
+                }
+                SetBkMode(hdc, TRANSPARENT as i32);
                 st.bg_brush as LRESULT
             }
             WM_CTLCOLORBTN => {
@@ -2233,12 +2507,41 @@ mod gui {
                     GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), len + 1);
                 }
                 SetBkMode(dis.hDC, TRANSPARENT as i32);
-                SetTextColor(dis.hDC, WHITE);
+                let contrast = high_contrast();
+                let fg = if contrast { GetSysColor(8) } else { WHITE }; // COLOR_WINDOWTEXT
+                let outline = if contrast { fg } else { GRAY };
+                let bg_brush = if contrast {
+                    GetSysColorBrush(5)
+                } else {
+                    st.bg_brush
+                }; // COLOR_WINDOW
+                let button_brush = if contrast {
+                    GetSysColorBrush(5)
+                } else {
+                    st.surface_brush
+                };
+                let border_brush = if contrast {
+                    GetSysColorBrush(8)
+                } else {
+                    st.border_brush
+                };
+                SetTextColor(dis.hDC, fg);
                 let mut rc = dis.rcItem;
                 match id {
                     ID_CONTINUE | ID_INSTALL | ID_DONE | ID_WARN_OVERWRITE => {
-                        FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
-                        SetTextColor(dis.hDC, BG);
+                        if contrast {
+                            FillRect(dis.hDC, &dis.rcItem, button_brush);
+                            FrameRect(dis.hDC, &dis.rcItem, border_brush);
+                        } else {
+                            FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
+                            let lip = RECT {
+                                top: dis.rcItem.bottom
+                                    - ((GetDpiForWindow(hwnd) * 4 / 96) as i32).max(2),
+                                ..dis.rcItem
+                            };
+                            FillRect(dis.hDC, &lip, st.crimson_shade);
+                            rc.bottom = lip.top;
+                        }
                         DrawTextW(
                             dis.hDC,
                             buf.as_ptr(),
@@ -2264,7 +2567,7 @@ mod gui {
                         // comes from the State fields — the controls are
                         // plain owner-draw push buttons and keep no
                         // check state of their own (see State).
-                        FillRect(dis.hDC, &dis.rcItem, st.bg_brush);
+                        FillRect(dis.hDC, &dis.rcItem, bg_brush);
                         // A post-install step whose target was found is a
                         // plain line of text (its caption says so).
                         if let Some(i) = post_index(st, id) {
@@ -2304,33 +2607,43 @@ mod gui {
                             bottom: top + glyph,
                         };
                         if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
-                            let pen = CreatePen(PS_SOLID, 2, GRAY);
+                            let pen = CreatePen(PS_SOLID, 2, outline);
                             let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(dis.hDC, st.bg_brush);
+                            let old_brush = SelectObject(dis.hDC, bg_brush);
                             Ellipse(dis.hDC, g.left, g.top, g.right, g.bottom);
                             SelectObject(dis.hDC, old_brush);
                             SelectObject(dis.hDC, old_pen);
                             DeleteObject(pen);
                             if checked {
-                                // Solid crimson dot, 10px across.
-                                let pen2 = CreatePen(PS_SOLID, 1, CRIMSON);
+                                // Selected dot, with a contrasting edge.
+                                let pen2 = CreatePen(PS_SOLID, 1, fg);
                                 let old_pen2 = SelectObject(dis.hDC, pen2);
-                                let old_brush2 = SelectObject(dis.hDC, st.crimson_brush);
+                                let old_brush2 = SelectObject(
+                                    dis.hDC,
+                                    if contrast {
+                                        border_brush
+                                    } else {
+                                        st.crimson_brush
+                                    },
+                                );
                                 Ellipse(dis.hDC, g.left + 5, g.top + 5, g.right - 5, g.bottom - 5);
                                 SelectObject(dis.hDC, old_brush2);
                                 SelectObject(dis.hDC, old_pen2);
                                 DeleteObject(pen2);
                             }
                         } else if checked {
-                            // Crimson box with a charcoal check mark.
-                            let pen = CreatePen(PS_SOLID, 1, CRIMSON);
+                            // Filled box with a contrasting check mark.
+                            let pen = CreatePen(PS_SOLID, 1, if contrast { fg } else { CRIMSON });
                             let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(dis.hDC, st.crimson_brush);
+                            let old_brush = SelectObject(
+                                dis.hDC,
+                                if contrast { bg_brush } else { st.crimson_brush },
+                            );
                             Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
                             SelectObject(dis.hDC, old_brush);
                             SelectObject(dis.hDC, old_pen);
                             DeleteObject(pen);
-                            let pen2 = CreatePen(PS_SOLID, 2, BG);
+                            let pen2 = CreatePen(PS_SOLID, 2, fg);
                             let old_pen2 = SelectObject(dis.hDC, pen2);
                             MoveToEx(dis.hDC, g.left + 4, g.top + 10, std::ptr::null_mut());
                             LineTo(dis.hDC, g.left + 8, g.top + 15);
@@ -2338,9 +2651,9 @@ mod gui {
                             SelectObject(dis.hDC, old_pen2);
                             DeleteObject(pen2);
                         } else {
-                            let pen = CreatePen(PS_SOLID, 2, GRAY);
+                            let pen = CreatePen(PS_SOLID, 2, outline);
                             let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(dis.hDC, st.bg_brush);
+                            let old_brush = SelectObject(dis.hDC, bg_brush);
                             Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
                             SelectObject(dis.hDC, old_brush);
                             SelectObject(dis.hDC, old_pen);
@@ -2358,8 +2671,8 @@ mod gui {
                     _ => {
                         // Plain push buttons (Back / Browse / Launch):
                         // charcoal surface, light border, white caption.
-                        FillRect(dis.hDC, &dis.rcItem, st.surface_brush);
-                        FrameRect(dis.hDC, &dis.rcItem, st.border_brush);
+                        FillRect(dis.hDC, &dis.rcItem, button_brush);
+                        FrameRect(dis.hDC, &dis.rcItem, border_brush);
                         DrawTextW(
                             dis.hDC,
                             buf.as_ptr(),
@@ -2368,6 +2681,11 @@ mod gui {
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                         );
                     }
+                }
+                if dis.itemState & ODS_FOCUS != 0 {
+                    let mut focus = dis.rcItem;
+                    InflateRect(&mut focus, -3, -3);
+                    DrawFocusRect(dis.hDC, &focus);
                 }
                 1
             }
@@ -2511,7 +2829,6 @@ mod gui {
                     }
                     ID_INSTALL => {
                         let (opts, dir) = collect_options(hwnd, st);
-                        st.install_started = Some(std::time::Instant::now());
                         let cfg = config::active().cfg.clone();
                         // Minimum Windows build gate.
                         if cfg.min_windows_build > 0 {
@@ -2536,7 +2853,8 @@ mod gui {
                                         &[&cfg.min_windows_build.to_string(), &build.to_string()],
                                     ),
                                 );
-                                show_result(hwnd, 0);
+                                ShowWindow(GetDlgItem(hwnd, ID_DETAILS), SW_HIDE);
+                                show_result(hwnd, 0, false);
                                 return 0;
                             }
                         }
@@ -2676,6 +2994,35 @@ mod gui {
                         }
                         0
                     }
+                    ID_DETAILS => {
+                        st.details_open = !st.details_open;
+                        set_text(
+                            GetDlgItem(hwnd, ID_DETAILS),
+                            tr(
+                                st,
+                                if st.details_open {
+                                    "hideDetails"
+                                } else {
+                                    "details"
+                                },
+                            ),
+                        );
+                        ShowWindow(
+                            GetDlgItem(hwnd, ID_TRANSCRIPT),
+                            if st.details_open { SW_SHOW } else { SW_HIDE },
+                        );
+                        if st.details_open {
+                            if st.local_install_running {
+                                SetTimer(hwnd, DETAILS_TIMER, 120, None);
+                            }
+                            refresh_details(hwnd, st);
+                        } else {
+                            KillTimer(hwnd, DETAILS_TIMER);
+                            let edit = GetDlgItem(hwnd, ID_TRANSCRIPT);
+                            SendMessageW(edit, EM_SETSEL, 0, 0);
+                        }
+                        0
+                    }
                     ID_CANCEL => {
                         st.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                         set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "cancelling"));
@@ -2712,38 +3059,49 @@ mod gui {
                     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
+            WM_TIMER if wparam == DETAILS_TIMER => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                if let Some(st) = ptr.as_mut() {
+                    let is_current = refresh_details(hwnd, st);
+                    if !st.local_install_running && is_current {
+                        KillTimer(hwnd, DETAILS_TIMER);
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                if let Some(st) = ptr.as_mut() {
+                    if st.local_install_running {
+                        // Closing the wizard must not kill a file copy or rollback.
+                        if IsWindowVisible(GetDlgItem(hwnd, ID_CANCEL)) != 0 {
+                            st.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "cancelling"));
+                        }
+                        return 0;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_APP_PROGRESS => {
-                let bar = GetDlgItem(hwnd, ID_PROGRESS);
-                SendMessageW(bar, PBM_SETPOS, wparam, 0);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
-                if !ptr.is_null() {
-                    let st = &*ptr;
-                    if let Ok(slot) = st.progress_slot.lock() {
-                        if let Some(info) = &*slot {
-                            let text = i18n::f(
+                if let Some(st) = ptr.as_ref() {
+                    let info = st.progress_slot.lock().ok().and_then(|s| s.clone());
+                    if let Some(info) = info {
+                        // Only a successful result gets a full completion bar.
+                        set_measured_bar(hwnd, Some(info.percent().min(99)));
+                        if !st.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            let detail = i18n::f(
                                 &st.lang,
-                                "extracting",
+                                "copyCounts",
                                 &[
-                                    &info.current_file,
                                     &info.files_done.to_string(),
                                     &info.files_total.to_string(),
-                                    &info.percent().to_string(),
+                                    &super::human_size(info.bytes_done),
+                                    &super::human_size(info.bytes_total),
                                 ],
                             );
-                            let eta = st.install_started.map(|t0| {
-                                let el = t0.elapsed().as_secs_f64();
-                                if info.bytes_done > 0 && info.bytes_total > 0 && el > 0.0 {
-                                    let total =
-                                        el * info.bytes_total as f64 / info.bytes_done as f64;
-                                    format!("  ~{}s", (total - el).max(0.0).round() as u64)
-                                } else {
-                                    String::new()
-                                }
-                            });
-                            set_text(
-                                GetDlgItem(hwnd, ID_DETAIL),
-                                &format!("{text}{}", eta.unwrap_or_default()),
-                            );
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), &detail);
                         }
                     }
                 }
@@ -2753,16 +3111,27 @@ mod gui {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
                 if !ptr.is_null() {
                     let st = &*ptr;
-                    // Files are in place: cancelling no longer applies.
-                    ShowWindow(GetDlgItem(hwnd, ID_CANCEL), SW_HIDE);
-                    set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "finishing"));
+                    let (key, can_cancel) = match wparam {
+                        1 => ("preparing", true),
+                        2 => ("copying", true),
+                        3 => ("registering", false),
+                        _ => ("finishing", false),
+                    };
+                    ShowWindow(
+                        GetDlgItem(hwnd, ID_CANCEL),
+                        if can_cancel { SW_SHOW } else { SW_HIDE },
+                    );
+                    set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, key));
                     set_text(GetDlgItem(hwnd, ID_DETAIL), "");
+                    set_measured_bar(hwnd, if wparam == 2 { Some(0) } else { None });
                 }
                 0
             }
             WM_APP_DONE => {
                 let cfg = config::active().cfg.clone();
-                let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
+                let st = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State);
+                st.local_install_running = false;
+                set_measured_bar(hwnd, Some(if wparam == 1 { 100 } else { 0 }));
                 let l = st.lang.as_str();
                 let success = cfg.text("success_message", l);
                 let failure = cfg.text("failure_message", l);
@@ -2800,7 +3169,10 @@ mod gui {
                         set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "seeLog"));
                     }
                 }
-                show_result(hwnd, wparam);
+                if refresh_details(hwnd, st) {
+                    KillTimer(hwnd, DETAILS_TIMER);
+                }
+                show_result(hwnd, wparam, st.details_open);
                 0
             }
             WM_DESTROY => {
@@ -2809,6 +3181,7 @@ mod gui {
                     let st = Box::from_raw(ptr);
                     DeleteObject(st.bg_brush);
                     DeleteObject(st.crimson_brush);
+                    DeleteObject(st.crimson_shade);
                     DeleteObject(st.surface_brush);
                     DeleteObject(st.border_brush);
                     for f in &st.fonts {
