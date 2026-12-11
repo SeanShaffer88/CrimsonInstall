@@ -1,6 +1,7 @@
 use crate::{parse_install_json, resolve_install_dir, InstallerConfig, RegistryStore, Scope};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -99,9 +100,26 @@ fn path_identity(path: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
+const MAX_INSTALL_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+
 fn owned_install(cfg: &InstallerConfig, path: &Path) -> Option<ExistingInstall> {
     let identity = path_identity(path)?;
-    let text = fs::read_to_string(identity.join("install.json")).ok()?;
+    let marker = identity.join("install.json");
+    // Older releases write a regular local record. Do not follow a marker
+    // symlink or read an arbitrarily large file from a selected folder.
+    let metadata = fs::symlink_metadata(&marker).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_INSTALL_RECORD_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let read = fs::File::open(marker)
+        .ok()?
+        .take(MAX_INSTALL_RECORD_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if read as u64 > MAX_INSTALL_RECORD_BYTES {
+        return None;
+    }
     let text = text.trim();
     if !text.starts_with('{') || !text.ends_with('}') {
         return None;

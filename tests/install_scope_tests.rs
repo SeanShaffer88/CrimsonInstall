@@ -196,6 +196,19 @@ fn a_bare_exe_foreign_record_or_moved_marker_is_not_an_update() {
     .is_empty());
 }
 
+#[test]
+fn an_oversized_marker_does_not_count_as_an_owned_install() {
+    let f = Fixture::new();
+    f.make_record(Scope::User, &f.user);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(f.user.join("install.json"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(detect(&f.cfg, &f.local, &f.pf, None, None).is_empty());
+}
+
 #[cfg(windows)]
 #[test]
 fn install_engine_refuses_the_other_scope_even_with_force() {
