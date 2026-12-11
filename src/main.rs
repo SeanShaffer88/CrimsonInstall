@@ -1365,7 +1365,7 @@ mod gui {
                 }
                 if msg.message == WM_KEYDOWN
                     && msg.wParam == VK_TAB as WPARAM
-                    && IsWindowVisible(GetDlgItem(hwnd, ID_DETAILS)) != 0
+                    && IsWindowVisible(GetDlgItem(hwnd, ID_STATUS)) != 0
                     && IsDialogMessageW(hwnd, &msg) != 0
                 {
                     continue;
@@ -3331,6 +3331,14 @@ mod gui {
                     }
                     ShowWindow(hwnd, SW_SHOW);
                     SetForegroundWindow(hwnd);
+                    // The Install button that owned focus is on a hidden
+                    // page, so return keyboard focus to a visible action.
+                    let action = if wparam == 1 || wparam == 3 {
+                        ID_LAUNCH
+                    } else {
+                        ID_DONE
+                    };
+                    SetFocus(GetDlgItem(hwnd, action));
                 }
                 0
             }
