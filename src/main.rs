@@ -864,15 +864,17 @@ mod gui {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{
-        InitCommonControlsEx, SetWindowTheme, DRAWITEMSTRUCT, EM_GETFIRSTVISIBLELINE, EM_GETSEL,
-        EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX,
-        ODS_FOCUS, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETMARQUEE, PBM_SETPOS, PBS_MARQUEE,
-        PBS_SMOOTH, PROGRESS_CLASSW,
+        InitCommonControlsEx, SetWindowTheme, BST_CHECKED, BST_UNCHECKED, CDDS_PREPAINT,
+        CDIS_DISABLED, CDIS_FOCUS, CDRF_DODEFAULT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT,
+        EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_SCROLLCARET, EM_SETSEL,
+        ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW, ODS_FOCUS,
+        PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETMARQUEE, PBM_SETPOS, PBS_MARQUEE, PBS_SMOOTH,
+        PROGRESS_CLASSW,
     };
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_TAB};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
     use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -888,6 +890,14 @@ mod gui {
     const WM_APP_STAGE: u32 = WM_APP + 12;
     const WM_APP_ELEVATED_DONE: u32 = WM_APP + 13;
 
+    /// Check boxes and radio buttons are real BS_CHECKBOX / BS_RADIOBUTTON
+    /// controls (not the AUTO kinds: State holds the value and mirrors it
+    /// with BM_SETCHECK), painted through NM_CUSTOMDRAW. Owner-draw push
+    /// buttons were reported to screen readers as plain buttons with no
+    /// checked state.
+    const CHOICE_CHECKBOX: u32 = BS_CHECKBOX as u32 | WS_TABSTOP;
+    /// DM_GETDEFID reply marker (DC_HASDEFID).
+    const DC_HASDEFID: usize = 0x534B;
     const SS_CENTER: u32 = 0x0001;
     const SS_NOPREFIX: u32 = 0x0080;
     const SS_ENDELLIPSIS: u32 = 0x4000;
@@ -1017,15 +1027,13 @@ mod gui {
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
         elevation_log_before: Option<(u64, std::time::SystemTime)>,
-        // Check/radio state lives here, not in the controls. The
-        // checkbox/radio controls are created BS_OWNERDRAW (0xB), and
-        // that value fills the whole button-type nibble — the
-        // BS_AUTOCHECKBOX (0x3) / BS_AUTORADIOBUTTON (0x9) bits OR'd
-        // with it collapse back to 0xB, a plain push button. Push
-        // buttons keep no check state, so BM_GETCHECK always read
-        // "unchecked": the glyphs never painted a mark and
-        // collect_options saw every option as off (v0.7.1 fix; the
-        // v0.7.0 association master switch had the same bug).
+        // Check/radio state lives here; the controls mirror it. Until
+        // v0.15.1 they were BS_OWNERDRAW (0xB) push buttons — that value
+        // fills the whole button-type nibble, so OR'd AUTO bits collapsed
+        // to a push button with no check state (the v0.7.1 fix moved the
+        // state here). They are now BS_CHECKBOX / BS_RADIOBUTTON, which
+        // never change their own check: sync_choices copies these fields
+        // into them with BM_SETCHECK so screen readers see role and state.
         opt_system_scope: bool,
         installed: Vec<ExistingInstall>,
         opt_desktop: bool,
@@ -1206,6 +1214,195 @@ mod gui {
         let t = w(text);
         SetWindowTextW(hwnd, t.as_ptr());
     }
+    fn is_choice(id: i32) -> bool {
+        matches!(
+            id,
+            ID_RADIO_USER
+                | ID_RADIO_SYSTEM
+                | ID_CHK_DESKTOP
+                | ID_CHK_STARTMENU
+                | ID_CHK_AUTOSTART
+                | ID_CHK_TRAY
+                | ID_CHK_MINIMIZED
+                | ID_ASSOC
+                | ID_POST_BASE..=ID_POST_LAST
+                | ID_COMP_BASE..=ID_COMP_LAST
+        )
+    }
+
+    /// The State value a check box or radio button shows.
+    fn choice_checked(st: &State, id: i32) -> bool {
+        match id {
+            ID_POST_BASE..=ID_POST_LAST => post_index(st, id)
+                .and_then(|i| st.opt_post.get(i).copied())
+                .unwrap_or(false),
+            ID_COMP_BASE..=ID_COMP_LAST => comp_index(st, id)
+                .and_then(|i| st.opt_comp.get(i).copied())
+                .unwrap_or(false),
+            ID_RADIO_USER => !st.opt_system_scope,
+            ID_RADIO_SYSTEM => st.opt_system_scope,
+            ID_CHK_DESKTOP => st.opt_desktop,
+            ID_CHK_STARTMENU => st.opt_start_menu,
+            ID_CHK_AUTOSTART => st.opt_autostart,
+            ID_CHK_TRAY => st.opt_tray,
+            ID_ASSOC => st.opt_associate,
+            ID_CHK_MINIMIZED => st.opt_minimized,
+            _ => false,
+        }
+    }
+
+    /// Copy every check box / radio value from State into its control.
+    /// BM_SETCHECK repaints a control whose value changed and raises the
+    /// state-change event that screen readers announce.
+    unsafe fn sync_choices(hwnd: HWND, st: &State) {
+        let ids = [
+            ID_RADIO_USER,
+            ID_RADIO_SYSTEM,
+            ID_CHK_DESKTOP,
+            ID_CHK_STARTMENU,
+            ID_CHK_AUTOSTART,
+            ID_CHK_TRAY,
+            ID_CHK_MINIMIZED,
+            ID_ASSOC,
+        ];
+        let rows = st
+            .post_ids
+            .iter()
+            .chain(st.comp_ids.iter())
+            .map(|&(_, id)| id);
+        for id in ids.into_iter().chain(rows) {
+            let ctl = GetDlgItem(hwnd, id);
+            if !ctl.is_null() {
+                let state = if choice_checked(st, id) {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                };
+                SendMessageW(ctl, BM_SETCHECK, state as WPARAM, 0);
+            }
+        }
+    }
+
+    /// Paint a check box or radio button (NM_CUSTOMDRAW, CDDS_PREPAINT):
+    /// themed comctl32 v6 controls would paint the caption in system
+    /// colours on a light box; here the caption is white on charcoal and
+    /// the glyph is a charcoal box/circle with a bold crimson mark when
+    /// checked. High contrast uses the system colours.
+    unsafe fn paint_choice(st: &State, cd: &NMCUSTOMDRAW) {
+        let id = cd.hdr.idFrom as i32;
+        let ctl = cd.hdr.hwndFrom;
+        let hdc = cd.hdc;
+        let len = GetWindowTextLengthW(ctl);
+        let mut buf = vec![0u16; (len.max(0) + 1) as usize];
+        if len > 0 {
+            GetWindowTextW(ctl, buf.as_mut_ptr(), len + 1);
+        }
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let contrast = high_contrast();
+        let disabled = cd.uItemState & CDIS_DISABLED != 0;
+        let fg = if contrast {
+            GetSysColor(if disabled { 17 } else { 8 }) // COLOR_GRAYTEXT / COLOR_WINDOWTEXT
+        } else if disabled {
+            GRAY
+        } else {
+            WHITE
+        };
+        let outline = if contrast { fg } else { GRAY };
+        let bg_brush = if contrast {
+            GetSysColorBrush(5) // COLOR_WINDOW
+        } else {
+            st.bg_brush
+        };
+        let border_brush = if contrast {
+            GetSysColorBrush(8)
+        } else {
+            st.border_brush
+        };
+        SetTextColor(hdc, fg);
+        let mut rc = cd.rc;
+        FillRect(hdc, &cd.rc, bg_brush);
+        // A post-install step whose target was found is a plain line of
+        // text (its caption says so); the control is disabled.
+        let found = post_index(st, id)
+            .map(|i| st.post_found.get(i).map(Option::is_some).unwrap_or(false))
+            .unwrap_or(false);
+        if !found {
+            let checked = choice_checked(st, id);
+            let glyph = 20;
+            let top = cd.rc.top + (cd.rc.bottom - cd.rc.top - glyph) / 2;
+            let g = RECT {
+                left: cd.rc.left,
+                top,
+                right: cd.rc.left + glyph,
+                bottom: top + glyph,
+            };
+            if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
+                let pen = CreatePen(PS_SOLID, 2, outline);
+                let old_pen = SelectObject(hdc, pen);
+                let old_brush = SelectObject(hdc, bg_brush);
+                Ellipse(hdc, g.left, g.top, g.right, g.bottom);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(pen);
+                if checked {
+                    // Selected dot, with a contrasting edge.
+                    let pen2 = CreatePen(PS_SOLID, 1, fg);
+                    let old_pen2 = SelectObject(hdc, pen2);
+                    let old_brush2 = SelectObject(
+                        hdc,
+                        if contrast {
+                            border_brush
+                        } else {
+                            st.crimson_brush
+                        },
+                    );
+                    Ellipse(hdc, g.left + 5, g.top + 5, g.right - 5, g.bottom - 5);
+                    SelectObject(hdc, old_brush2);
+                    SelectObject(hdc, old_pen2);
+                    DeleteObject(pen2);
+                }
+            } else if checked {
+                // Filled box with a contrasting check mark.
+                let pen = CreatePen(PS_SOLID, 1, if contrast { fg } else { CRIMSON });
+                let old_pen = SelectObject(hdc, pen);
+                let old_brush =
+                    SelectObject(hdc, if contrast { bg_brush } else { st.crimson_brush });
+                Rectangle(hdc, g.left, g.top, g.right, g.bottom);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(pen);
+                let pen2 = CreatePen(PS_SOLID, 2, fg);
+                let old_pen2 = SelectObject(hdc, pen2);
+                MoveToEx(hdc, g.left + 4, g.top + 10, std::ptr::null_mut());
+                LineTo(hdc, g.left + 8, g.top + 15);
+                LineTo(hdc, g.left + 16, g.top + 5);
+                SelectObject(hdc, old_pen2);
+                DeleteObject(pen2);
+            } else {
+                let pen = CreatePen(PS_SOLID, 2, outline);
+                let old_pen = SelectObject(hdc, pen);
+                let old_brush = SelectObject(hdc, bg_brush);
+                Rectangle(hdc, g.left, g.top, g.right, g.bottom);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(pen);
+            }
+            rc.left += glyph + 10;
+        }
+        DrawTextW(
+            hdc,
+            buf.as_ptr(),
+            len,
+            &mut rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        if cd.uItemState & CDIS_FOCUS != 0 {
+            let mut focus = cd.rc;
+            InflateRect(&mut focus, -3, -3);
+            DrawFocusRect(hdc, &focus);
+        }
+    }
+
     unsafe fn show(group: &[HWND], visible: bool) {
         for &h in group {
             ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
@@ -1409,11 +1606,12 @@ mod gui {
                     -1 => return ExitCode::FAILURE,
                     _ => {}
                 }
-                if msg.message == WM_KEYDOWN
-                    && msg.wParam == VK_TAB as WPARAM
-                    && IsWindowVisible(GetDlgItem(hwnd, ID_STATUS)) != 0
-                    && IsDialogMessageW(hwnd, &msg) != 0
-                {
+                // Tab / Shift+Tab, arrow keys between the scope radios,
+                // Space and Enter on the focused control, and Alt+letter
+                // mnemonics, on every page. IsDialogMessageW skips hidden
+                // and disabled controls, so each page's tab order is just
+                // its visible WS_TABSTOP controls.
+                if IsDialogMessageW(hwnd, &msg) != 0 {
                     continue;
                 }
                 TranslateMessage(&msg);
@@ -1604,7 +1802,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Continue",
-            (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             160,
             276,
             220,
@@ -1616,7 +1814,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Read License",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             185,
             218,
             170,
@@ -1637,7 +1835,7 @@ mod gui {
                 hwnd,
                 "BUTTON",
                 "",
-                BS_OWNERDRAW as u32,
+                BS_OWNERDRAW as u32 | WS_TABSTOP,
                 150,
                 350,
                 240,
@@ -1671,7 +1869,10 @@ mod gui {
             hwnd,
             "EDIT",
             &lic_text,
-            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_BORDER,
+            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32
+                | WS_VSCROLL
+                | WS_BORDER
+                | WS_TABSTOP,
             30,
             52,
             480,
@@ -1684,7 +1885,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Back",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             205,
             338,
             130,
@@ -1715,7 +1916,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install for me only  (%LocalAppData%)",
-            BS_OWNERDRAW as u32 | WS_GROUP,
+            BS_RADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
             40,
             58,
             460,
@@ -1727,7 +1928,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install for all users  (Program Files, needs admin)",
-            BS_OWNERDRAW as u32,
+            BS_RADIOBUTTON as u32,
             40,
             88,
             460,
@@ -1739,7 +1940,7 @@ mod gui {
             hwnd,
             "EDIT",
             "",
-            WS_BORDER | ES_AUTOHSCROLL as u32,
+            WS_BORDER | WS_GROUP | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             40,
             124,
             360,
@@ -1751,7 +1952,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Browse...",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             408,
             122,
             92,
@@ -1781,7 +1982,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Create Desktop shortcut",
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             166,
             440,
@@ -1793,7 +1994,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Create Start Menu shortcut",
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             196,
             440,
@@ -1805,7 +2006,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Auto-start at Windows login",
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             226,
             440,
@@ -1817,7 +2018,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Run in system tray",
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             256,
             440,
@@ -1829,7 +2030,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Start minimized to system tray",
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             286,
             440,
@@ -1860,7 +2061,7 @@ mod gui {
                 hwnd,
                 "BUTTON",
                 "",
-                BS_OWNERDRAW as u32,
+                CHOICE_CHECKBOX,
                 40,
                 0,
                 460,
@@ -1871,6 +2072,10 @@ mod gui {
             set_font(h, body_font);
             st.view2.push(h);
             st.post_ids.push((i, id));
+            if st.post_found.get(i).map(Option::is_some).unwrap_or(false) {
+                // Already present: the row is a statement, not a choice.
+                EnableWindow(h, 0);
+            }
             rows.push(h);
         }
         // Component checkboxes share the remaining option rows.
@@ -1883,7 +2088,7 @@ mod gui {
                 hwnd,
                 "BUTTON",
                 &c.label_in(&st.lang),
-                BS_OWNERDRAW as u32,
+                CHOICE_CHECKBOX,
                 40,
                 0,
                 460,
@@ -1924,7 +2129,7 @@ mod gui {
             hwnd,
             "BUTTON",
             &assoc_text,
-            BS_OWNERDRAW as u32,
+            CHOICE_CHECKBOX,
             40,
             434,
             460,
@@ -1966,7 +2171,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Back",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             40,
             btn_y,
             120,
@@ -1978,7 +2183,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Install",
-            (BS_OWNERDRAW | BS_DEFPUSHBUTTON) as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             320,
             btn_y,
             180,
@@ -2197,7 +2402,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Overwrite",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             60,
             240,
             180,
@@ -2210,7 +2415,7 @@ mod gui {
             hwnd,
             "BUTTON",
             "Abort",
-            BS_OWNERDRAW as u32,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             300,
             240,
             180,
@@ -2229,6 +2434,7 @@ mod gui {
         show(&st.view_l, false);
         show(&st.view_w, false);
         apply_texts(hwnd, &st);
+        sync_choices(hwnd, &st);
         st
     }
 
@@ -2274,6 +2480,7 @@ mod gui {
     }
 
     unsafe fn update_scope_controls(hwnd: HWND, st: &State) {
+        sync_choices(hwnd, st);
         let (installs, decision) = scope_selection(hwnd, st);
         let mut lines: Vec<String> = installs
             .iter()
@@ -2784,6 +2991,32 @@ mod gui {
                 SetTextColor(hdc, WHITE);
                 st.bg_brush as LRESULT
             }
+            WM_NOTIFY => {
+                let hdr = &*(lparam as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW && is_choice(hdr.idFrom as i32) {
+                    let cd = &*(lparam as *const NMCUSTOMDRAW);
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+                    if cd.dwDrawStage == CDDS_PREPAINT && !ptr.is_null() {
+                        paint_choice(&*ptr, cd);
+                        return CDRF_SKIPDEFAULT as LRESULT;
+                    }
+                    return CDRF_DODEFAULT as LRESULT;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            DM_GETDEFID => {
+                // Enter activates the focused push button. The dialog
+                // manager only does that itself for BS_PUSHBUTTON-type
+                // controls; these are owner-drawn.
+                let focus = GetFocus();
+                let id = GetDlgCtrlID(focus);
+                let owner_draw =
+                    (GetWindowLongW(focus, GWL_STYLE) as u32 & 0xF) == BS_OWNERDRAW as u32;
+                if !focus.is_null() && GetParent(focus) == hwnd && owner_draw && id > 0 {
+                    return ((DC_HASDEFID << 16) | id as usize) as LRESULT;
+                }
+                0
+            }
             WM_DRAWITEM => {
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
@@ -2800,12 +3033,6 @@ mod gui {
                 SetBkMode(dis.hDC, TRANSPARENT as i32);
                 let contrast = high_contrast();
                 let fg = if contrast { GetSysColor(8) } else { WHITE }; // COLOR_WINDOWTEXT
-                let outline = if contrast { fg } else { GRAY };
-                let bg_brush = if contrast {
-                    GetSysColorBrush(5)
-                } else {
-                    st.bg_brush
-                }; // COLOR_WINDOW
                 let button_brush = if contrast {
                     GetSysColorBrush(5)
                 } else {
@@ -2839,124 +3066,6 @@ mod gui {
                             len,
                             &mut rc,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
-                    ID_CHK_DESKTOP
-                    | ID_CHK_STARTMENU
-                    | ID_CHK_AUTOSTART
-                    | ID_CHK_TRAY
-                    | ID_CHK_MINIMIZED
-                    | ID_ASSOC
-                    | ID_RADIO_USER
-                    | ID_RADIO_SYSTEM
-                    | ID_POST_BASE..=ID_POST_LAST => {
-                        // Owner-drawn check/radio: themed controls would
-                        // paint the caption in system colours on a light
-                        // box; here the caption is white on charcoal and
-                        // the glyph is a charcoal box/circle with a bold
-                        // crimson mark when checked. The checked state
-                        // comes from the State fields — the controls are
-                        // plain owner-draw push buttons and keep no
-                        // check state of their own (see State).
-                        FillRect(dis.hDC, &dis.rcItem, bg_brush);
-                        // A post-install step whose target was found is a
-                        // plain line of text (its caption says so).
-                        if let Some(i) = post_index(st, id) {
-                            if st.post_found.get(i).map(Option::is_some).unwrap_or(false) {
-                                DrawTextW(
-                                    dis.hDC,
-                                    buf.as_ptr(),
-                                    len,
-                                    &mut rc,
-                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                                );
-                                return 1;
-                            }
-                        }
-                        let checked = match id {
-                            ID_POST_BASE..=ID_POST_LAST => post_index(st, id)
-                                .and_then(|i| st.opt_post.get(i).copied())
-                                .unwrap_or(false),
-                            ID_COMP_BASE..=ID_COMP_LAST => comp_index(st, id)
-                                .and_then(|i| st.opt_comp.get(i).copied())
-                                .unwrap_or(false),
-                            ID_RADIO_USER => !st.opt_system_scope,
-                            ID_RADIO_SYSTEM => st.opt_system_scope,
-                            ID_CHK_DESKTOP => st.opt_desktop,
-                            ID_CHK_STARTMENU => st.opt_start_menu,
-                            ID_CHK_AUTOSTART => st.opt_autostart,
-                            ID_CHK_TRAY => st.opt_tray,
-                            ID_ASSOC => st.opt_associate,
-                            _ => st.opt_minimized,
-                        };
-                        let glyph = 20;
-                        let top = dis.rcItem.top + (dis.rcItem.bottom - dis.rcItem.top - glyph) / 2;
-                        let g = RECT {
-                            left: dis.rcItem.left,
-                            top,
-                            right: dis.rcItem.left + glyph,
-                            bottom: top + glyph,
-                        };
-                        if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
-                            let pen = CreatePen(PS_SOLID, 2, outline);
-                            let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(dis.hDC, bg_brush);
-                            Ellipse(dis.hDC, g.left, g.top, g.right, g.bottom);
-                            SelectObject(dis.hDC, old_brush);
-                            SelectObject(dis.hDC, old_pen);
-                            DeleteObject(pen);
-                            if checked {
-                                // Selected dot, with a contrasting edge.
-                                let pen2 = CreatePen(PS_SOLID, 1, fg);
-                                let old_pen2 = SelectObject(dis.hDC, pen2);
-                                let old_brush2 = SelectObject(
-                                    dis.hDC,
-                                    if contrast {
-                                        border_brush
-                                    } else {
-                                        st.crimson_brush
-                                    },
-                                );
-                                Ellipse(dis.hDC, g.left + 5, g.top + 5, g.right - 5, g.bottom - 5);
-                                SelectObject(dis.hDC, old_brush2);
-                                SelectObject(dis.hDC, old_pen2);
-                                DeleteObject(pen2);
-                            }
-                        } else if checked {
-                            // Filled box with a contrasting check mark.
-                            let pen = CreatePen(PS_SOLID, 1, if contrast { fg } else { CRIMSON });
-                            let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(
-                                dis.hDC,
-                                if contrast { bg_brush } else { st.crimson_brush },
-                            );
-                            Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
-                            SelectObject(dis.hDC, old_brush);
-                            SelectObject(dis.hDC, old_pen);
-                            DeleteObject(pen);
-                            let pen2 = CreatePen(PS_SOLID, 2, fg);
-                            let old_pen2 = SelectObject(dis.hDC, pen2);
-                            MoveToEx(dis.hDC, g.left + 4, g.top + 10, std::ptr::null_mut());
-                            LineTo(dis.hDC, g.left + 8, g.top + 15);
-                            LineTo(dis.hDC, g.left + 16, g.top + 5);
-                            SelectObject(dis.hDC, old_pen2);
-                            DeleteObject(pen2);
-                        } else {
-                            let pen = CreatePen(PS_SOLID, 2, outline);
-                            let old_pen = SelectObject(dis.hDC, pen);
-                            let old_brush = SelectObject(dis.hDC, bg_brush);
-                            Rectangle(dis.hDC, g.left, g.top, g.right, g.bottom);
-                            SelectObject(dis.hDC, old_brush);
-                            SelectObject(dis.hDC, old_pen);
-                            DeleteObject(pen);
-                        }
-                        rc.left += glyph + 10;
-                        DrawTextW(
-                            dis.hDC,
-                            buf.as_ptr(),
-                            len,
-                            &mut rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                         );
                     }
                     _ => {
@@ -3032,8 +3141,7 @@ mod gui {
                         // a click only notifies, so the scope state is
                         // kept in State and both glyphs are repainted.
                         st.opt_system_scope = id == ID_RADIO_SYSTEM;
-                        InvalidateRect(GetDlgItem(hwnd, ID_RADIO_USER), std::ptr::null(), 1);
-                        InvalidateRect(GetDlgItem(hwnd, ID_RADIO_SYSTEM), std::ptr::null(), 1);
+                        sync_choices(hwnd, st);
                         if st.installed.is_empty() {
                             let current = PathBuf::from(get_text(GetDlgItem(hwnd, ID_EDIT_PATH)));
                             let cfg = config::active().cfg.clone();
@@ -3060,7 +3168,7 @@ mod gui {
                             _ => &mut st.opt_minimized,
                         };
                         *slot = !*slot;
-                        InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
+                        sync_choices(hwnd, st);
                         0
                     }
                     ID_COMP_BASE..=ID_COMP_LAST => {
@@ -3068,7 +3176,7 @@ mod gui {
                             if let Some(v) = st.opt_comp.get_mut(i) {
                                 *v = !*v;
                             }
-                            InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
+                            sync_choices(hwnd, st);
                         }
                         0
                     }
@@ -3079,7 +3187,7 @@ mod gui {
                                 if let Some(v) = st.opt_post.get_mut(i) {
                                     *v = !*v;
                                 }
-                                InvalidateRect(GetDlgItem(hwnd, id), std::ptr::null(), 1);
+                                sync_choices(hwnd, st);
                             }
                         }
                         0

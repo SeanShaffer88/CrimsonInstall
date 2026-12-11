@@ -102,6 +102,24 @@ committed for the gnullvm test run — it was provided purely via environment va
 - Runs 7–10 automation in `scripts/field-verify.ps1` (`-Runs` + `-OldInstaller`/`-NewInstaller`/`-Components`/`-UpdateManifest`): written, syntax-balanced; run on a real PC during the next field pass.
 - `RELEASING.md`: release checklist incl. the tag delete+re-push gotcha.
 
+## Unreleased delta — keyboard and screen reader
+
+- Keyboard on every page (dialog-manager Tab / Shift+Tab, arrow keys
+  between the scope radios, Space, Enter on the focused button): Partially
+  Verified — a local test build (x86_64-pc-windows-msvc with the release
+  manifest) on Windows 11 moved focus through each page's controls in order
+  by posted key messages, Enter on Continue opened the options page, Space
+  toggled a check box and the arrows switched scope. Real keystrokes with a
+  person at the keyboard: Run 12 of `docs/FIELD_VERIFICATION.md`.
+- Check boxes / radio buttons are now `BS_CHECKBOX` / `BS_RADIOBUTTON`
+  (custom-drawn) mirroring State through `BM_SETCHECK`: Partially Verified —
+  MSAA (`oleacc`) on the same build reports role "check box" / "radio
+  button" with the checked state, and the state change after Space; `main`
+  reported "push button" with no state for the same controls. Narrator
+  itself not yet run (Run 12). Painting unchanged in the default theme
+  (screenshot compared); components, post-install rows and the
+  association row were not exercised by the sample project.
+
 ## Known limitations
 
 - Packager mode (v0.6.0, closed limitations): a packed exe's identity
