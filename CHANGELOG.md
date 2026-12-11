@@ -5,6 +5,9 @@ Newest first.
 
 ## [Unreleased]
 
+- **Setup shows the result of an install for all users.** The window
+  stays open until the install completes or fails.
+
 ## [0.15.0] - 2026-12-09
 
 - **Uninstall tasks now run.** The `Uninstall.exe` copy placed at

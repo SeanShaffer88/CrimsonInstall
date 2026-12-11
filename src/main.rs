@@ -464,11 +464,19 @@ fn run_cli(cli: &Cli) -> ExitCode {
                             let _ = target;
                         }
                     }
-                    ExitCode::SUCCESS
+                    if cli.wizard_result && !step_failures.is_empty() {
+                        ExitCode::from(cli::EXIT_WIZARD_WARNINGS)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 Err(e) => {
+                    log.line(&format!("install failed: {e}"));
                     if cli.json {
-                        println!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            crimsoninstall::json_escape(&e.to_string())
+                        );
                     } else {
                         eprintln!("install failed: {e}");
                     }
@@ -827,6 +835,7 @@ mod gui {
     const WM_APP_DONE: u32 = WM_APP + 11;
     /// Files are in; post-install steps are running.
     const WM_APP_STAGE: u32 = WM_APP + 12;
+    const WM_APP_ELEVATED_DONE: u32 = WM_APP + 13;
 
     const SS_CENTER: u32 = 0x0001;
     const SS_ENDELLIPSIS: u32 = 0x4000;
@@ -893,6 +902,7 @@ mod gui {
         install_started: Option<std::time::Instant>,
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
+        elevation_log_before: Option<(u64, std::time::SystemTime)>,
         // Check/radio state lives here, not in the controls. The
         // checkbox/radio controls are created BS_OWNERDRAW (0xB), and
         // that value fills the whole button-type nibble — the
@@ -1294,6 +1304,7 @@ mod gui {
             install_started: None,
             pending_opts: None,
             log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
+            elevation_log_before: None,
             // Checkbox defaults come from installer.toml `default_*`
             // keys; the scope default from `default_scope`.
             opt_system_scope: cfg.default_scope == Scope::System,
@@ -2041,15 +2052,8 @@ mod gui {
         vis(ID_DONE, true);
     }
 
-    /// Begin the background install (view 3) for the given options.
-    unsafe fn start_install(
-        hwnd: HWND,
-        st: &mut State,
-        opts: InstallOptions,
-        dir: PathBuf,
-        force: bool,
-    ) {
-        st.install_dir = dir.clone();
+    unsafe fn show_installing(hwnd: HWND, st: &mut State, dir: &std::path::Path, cancel: bool) {
+        st.install_dir = dir.to_path_buf();
         st.pending_opts = None;
         st.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut slot) = st.progress_slot.lock() {
@@ -2058,7 +2062,10 @@ mod gui {
         show(&st.view2, false);
         show(&st.view_w, false);
         show(&st.view3, true);
-        ShowWindow(GetDlgItem(hwnd, ID_CANCEL), SW_SHOW);
+        ShowWindow(
+            GetDlgItem(hwnd, ID_CANCEL),
+            if cancel { SW_SHOW } else { SW_HIDE },
+        );
         ShowWindow(GetDlgItem(hwnd, ID_LAUNCH), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_OPEN_FOLDER), SW_HIDE);
         ShowWindow(GetDlgItem(hwnd, ID_COPY_LOG), SW_HIDE);
@@ -2066,6 +2073,42 @@ mod gui {
         ShowWindow(GetDlgItem(hwnd, ID_DONE), SW_HIDE);
         set_text(GetDlgItem(hwnd, ID_STATUS), tr(st, "installing"));
         set_text(GetDlgItem(hwnd, ID_DETAIL), "");
+    }
+
+    fn log_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+        let file = std::fs::metadata(path).ok()?;
+        Some((file.len(), file.modified().ok()?))
+    }
+
+    /// The UAC child does the privileged work. The original wizard displays
+    /// its outcome and can launch the app normally, without elevating it.
+    unsafe fn await_elevated_install(
+        hwnd: HWND,
+        st: &mut State,
+        dir: &std::path::Path,
+        process: win::ElevatedInstaller,
+    ) {
+        show_installing(hwnd, st, dir, false);
+        let target = hwnd as isize;
+        std::thread::spawn(move || {
+            let mode = cli::elevated_result_mode(process.wait());
+            let target = target as HWND;
+            if mode == 1 || mode == 3 {
+                PostMessageW(target, WM_APP_PROGRESS, 100, 0);
+            }
+            PostMessageW(target, WM_APP_ELEVATED_DONE, mode, 0);
+        });
+    }
+
+    /// Begin the background install (view 3) for the given options.
+    unsafe fn start_install(
+        hwnd: HWND,
+        st: &mut State,
+        opts: InstallOptions,
+        dir: PathBuf,
+        force: bool,
+    ) {
+        show_installing(hwnd, st, &dir, true);
         let lang = st.lang.clone();
         let chosen = st.opt_post.clone();
         let cancel = st.cancel.clone();
@@ -2540,7 +2583,8 @@ mod gui {
                                 return 0;
                             }
                         }
-                        // Elevation: system scope relaunches elevated and exits.
+                        // Keep this wizard alive through the privileged child.
+                        // Starting that process does not prove the files were installed.
                         if opts.scope.needs_elevation() && !win::is_elevated() {
                             let params = cli::options_to_param_string(&opts)
                                 + &super::post_install_args(
@@ -2554,9 +2598,11 @@ mod gui {
                                         })
                                         .map(|(_, c)| c.id.clone())
                                         .collect::<Vec<_>>(),
-                                );
-                            if win::relaunch_elevated(&params) {
-                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                )
+                                + " --wizard-result";
+                            st.elevation_log_before = log_stamp(&st.log_path);
+                            if let Some(process) = win::start_elevated_installer(&params) {
+                                await_elevated_install(hwnd, st, &dir, process);
                             } else {
                                 let text = w(tr(st, "noAdmin"));
                                 let cap = w(tr(st, "setup"));
@@ -2760,7 +2806,7 @@ mod gui {
                 }
                 0
             }
-            WM_APP_DONE => {
+            WM_APP_DONE | WM_APP_ELEVATED_DONE => {
                 let cfg = config::active().cfg.clone();
                 let st = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State);
                 let l = st.lang.as_str();
@@ -2801,6 +2847,18 @@ mod gui {
                     }
                 }
                 show_result(hwnd, wparam);
+                // A different admin account may have a different temp folder.
+                // Do not offer to open an older log from this user's temp.
+                if msg == WM_APP_ELEVATED_DONE {
+                    let after = log_stamp(&st.log_path);
+                    if after.is_none() || after == st.elevation_log_before {
+                        ShowWindow(GetDlgItem(hwnd, ID_VIEW_LOG), SW_HIDE);
+                        ShowWindow(GetDlgItem(hwnd, ID_COPY_LOG), SW_HIDE);
+                        if wparam == 0 {
+                            set_text(GetDlgItem(hwnd, ID_DETAIL), "");
+                        }
+                    }
+                }
                 0
             }
             WM_DESTROY => {
