@@ -5,6 +5,20 @@ Newest first.
 
 ## [Unreleased]
 
+- **You can use Setup with the keyboard on every page.** Press Tab and
+  Shift+Tab to move between options and buttons. Press Space to select
+  or clear an option, and Enter to select a button. Use the arrow keys
+  to choose who the app is for. Before this fix the keyboard worked only
+  on the progress page.
+- **Screen readers now announce options as check boxes and radio
+  buttons, and say whether each one is selected.** Before this fix they
+  read every option as a button with no state. Options look the same.
+- **Component options now show a check box.** Before this fix they
+  looked like plain buttons and did not show whether they were selected.
+- **A post-install step that Setup already found is shown as
+  unavailable.** It is a statement, not a choice, so it is skipped when
+  you press Tab.
+
 - **Setup shows how much data it has processed.** The bar moves as Setup
   copies large files. Setup names the steps it cannot measure. The bar
   does not show completion before Setup completes its work.

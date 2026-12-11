@@ -243,7 +243,22 @@ for steps 1–2.
 the extra parameters documented in the script header: `-OldInstaller`/
 `-NewInstaller` for Run 7, `-Components` for Run 8.)
 
-## Results table (fill in per run)
+## Run 12 — keyboard and screen reader (either account; v0.15.1+)
+
+1. Open the installer and don't use the mouse. Press Tab and Shift+Tab
+   on each page. **Expected:** focus moves through every visible button,
+   option and the folder box, and a focus border shows where it is.
+2. On the options page, press Space on a check box. **Expected:** it
+   toggles. Press the Up and Down arrows on the scope options.
+   **Expected:** the selection moves and the folder path changes with it.
+3. Press Enter on Continue, Back and Read License. **Expected:** each
+   one acts as if clicked. (Don't press Enter on Install unless you mean
+   to install.)
+4. Turn on Narrator (Ctrl+Win+Enter) and Tab through the options page.
+   **Expected:** each option is read as "check box" or "radio button"
+   with "checked" or "not checked", and the state change is read when
+   you press Space.
+
 
 | Date | Windows build | Installer version | Run | Result | Notes |
 |---|---|---|---|---|---|
@@ -258,6 +273,7 @@ the extra parameters documented in the script header: `-OldInstaller`/
 | | | | 9 — task phases + verbs | | |
 | | | | 10 — update channel | | |
 | | | | 11 — reliability features | | |
+| | | | 12 — keyboard and screen reader | | |
 
 Attach the `crimson-verify.log` the script writes (Desktop by default)
 to any failure report.
