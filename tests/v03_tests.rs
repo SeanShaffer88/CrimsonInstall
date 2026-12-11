@@ -9,7 +9,7 @@ use crimsoninstall::install::{
 use crimsoninstall::{
     build_install_plan, classify_target, install_plan_json, pack_archive, pack_archive_v2,
     parse_config, required_space, space_ok, uninstall_plan_text, unpack_archive, Compression,
-    Scope, TargetState,
+    MemoryRegistry, Scope, TargetState,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,6 +149,7 @@ fn dry_run_install_touches_nothing() {
     };
     let blob = pack_archive(&[("Widget.exe".to_string(), b"w".to_vec())]);
     let mut log = InstallLog::new(None);
+    let mut registry = MemoryRegistry::new();
     let rep = perform_install_full(
         &cfg,
         &opts,
@@ -157,6 +158,7 @@ fn dry_run_install_touches_nothing() {
         &root.join("pf"),
         Path::new("/nonexistent/stub.exe"),
         InstallCtx {
+            registry: Some(&mut registry),
             dry_run: true,
             ..InstallCtx::default()
         },
@@ -194,6 +196,7 @@ fn cancel_mid_install_leaves_no_partial_state() {
         ..InstallOptions::default()
     };
     let mut log = InstallLog::new(None);
+    let mut registry = MemoryRegistry::new();
     let res = perform_install_full(
         &cfg,
         &opts,
@@ -202,6 +205,7 @@ fn cancel_mid_install_leaves_no_partial_state() {
         &root.join("pf"),
         Path::new("/nonexistent/stub.exe"),
         InstallCtx {
+            registry: Some(&mut registry),
             cancel: Some(&cancel),
             after_file: Some(&hook),
             ..InstallCtx::default()
@@ -237,6 +241,7 @@ fn collision_and_space_checks() {
         ..InstallOptions::default()
     };
     let mut log = InstallLog::new(None);
+    let mut registry = MemoryRegistry::new();
     let res = perform_install_full(
         &cfg,
         &opts,
@@ -244,7 +249,10 @@ fn collision_and_space_checks() {
         &root.join("local"),
         &root.join("pf"),
         Path::new("/nonexistent/stub.exe"),
-        InstallCtx::default(),
+        InstallCtx {
+            registry: Some(&mut registry),
+            ..InstallCtx::default()
+        },
         &mut log,
     );
     assert!(res.is_err());
@@ -259,6 +267,7 @@ fn collision_and_space_checks() {
         Path::new("/nonexistent/stub.exe"),
         InstallCtx {
             force: true,
+            registry: Some(&mut registry),
             ..InstallCtx::default()
         },
         &mut log,
@@ -271,6 +280,7 @@ fn collision_and_space_checks() {
     assert!(space_ok(100, 110));
     assert!(!space_ok(100, 109));
     let mut log2 = InstallLog::new(None);
+    let mut fresh_registry = MemoryRegistry::new();
     let target2 = root.join("t2");
     let opts2 = InstallOptions {
         custom_dir: Some(target2),
@@ -285,11 +295,12 @@ fn collision_and_space_checks() {
         Path::new("/nonexistent/stub.exe"),
         InstallCtx {
             free_space: Some(0),
+            registry: Some(&mut fresh_registry),
             ..InstallCtx::default()
         },
         &mut log2,
     );
-    assert!(res2.is_err());
+    assert_eq!(res2.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
 }
 
 #[test]
@@ -413,6 +424,7 @@ fn progress_callback_reports_files_and_bytes() {
         seen.push(info.describe());
     };
     let mut log = InstallLog::new(None);
+    let mut registry = MemoryRegistry::new();
     perform_install_full(
         &cfg,
         &opts,
@@ -421,6 +433,7 @@ fn progress_callback_reports_files_and_bytes() {
         &root.join("pf"),
         Path::new("/nonexistent/stub.exe"),
         InstallCtx {
+            registry: Some(&mut registry),
             progress: Some(&mut progress),
             ..InstallCtx::default()
         },
