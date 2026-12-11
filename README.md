@@ -256,8 +256,8 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.14.0. New in this version: the installer window asks before a
-downgrade, when an older installer runs over a newer install.
+v0.16.0. Setup scales its controls and text together, shows real install
+progress, and is easier to use with a keyboard or screen reader.
 The installer has been field-verified on a real Windows PC —
 install, UAC elevation, shortcuts, file associations, uninstall, failed-upgrade
 restore, components, task phases, and the update channel (run-sheet runs 1–10)
@@ -306,7 +306,8 @@ Everything the window can do can be done from the command line:
 | `--log <path>` | Session log path (default `%TEMP%\<Prog>-install.log`) |
 | `--log-to-install-dir` | Also write the session log into the install folder (`install.log`) |
 | `--verbose` / `--debug` / `--trace` | Logging verbosity |
-| `--help` / `--version` | Usage / version |
+| --help / --version | Usage / version |
+| `--third-party-notices` | Read the licenses for the included fonts |
 | `pack …` | Build a bundled Setup.exe from a stub (see `docs/AI_PACKAGING.md`) |
 | `inspect <exe>` | Report a file's bundle, config, payload list, and SHA-256 |
 | `strip <exe> --out <stub>` | Remove a bundle, returning the stub it was packed from |

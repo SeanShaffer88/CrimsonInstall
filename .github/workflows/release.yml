@@ -26,10 +26,11 @@ jobs:
         uses: ilammy/msvc-dev-cmd@c1ed231f339aec74961130db0459823a08f1b215 # v1.9.0
         with:
           arch: arm64
-      - name: llvm-tools for windres
-        run: rustup component add llvm-tools
       - name: Build (release, arm64 windows msvc)
         run: cargo build --release --target aarch64-pc-windows-msvc
+      - name: Verify ARM64 Setup resources
+        shell: pwsh
+        run: ./scripts/verify-setup-resources.ps1 -Path target/aarch64-pc-windows-msvc/release/crimsoninstall.exe -Machine arm64
       - name: Stage arm64 setup
         shell: pwsh
         run: |
@@ -91,6 +92,8 @@ jobs:
         shell: pwsh
         run: |
           scripts/build-release.ps1
+          $setup = Get-Item -Path "dist/CrimsonInstall-${{ github.ref_name }}-x64-Setup.exe"
+          ./scripts/verify-setup-resources.ps1 -Path $setup.FullName -Machine x64
           Add-Content dist/SHA256SUMS.txt (Get-Content dist/linux-sha256.txt) -Encoding ascii
           if (Test-Path dist/arm64-sha256.txt) { Add-Content dist/SHA256SUMS.txt (Get-Content dist/arm64-sha256.txt) -Encoding ascii }
       - name: Extract release notes (this version's CHANGELOG section only)
