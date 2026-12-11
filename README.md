@@ -149,6 +149,8 @@ installers, they might.
   Setup names other steps instead of estimating their progress. Select
   **Details** to scroll through or copy recent messages while Setup runs.
   **Cancel** stops copying and rolls back the changes made in this run.
+  For an install for all users, the progress view opens after Windows
+  gets your permission.
 - **Done:** offers Launch, Open install folder, and View log. On
   failure it offers View log and Copy log path.
 - **Shortcuts and registration:** `.lnk` shortcuts are made with

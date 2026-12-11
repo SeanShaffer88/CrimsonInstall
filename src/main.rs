@@ -293,6 +293,9 @@ fn run_cli(cli: &Cli) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+                if cli.wizard_progress && !crimsoninstall::win::is_elevated() {
+                    return ExitCode::FAILURE;
+                }
                 if opts.scope.needs_elevation()
                     && !cli.dry_run
                     && !crimsoninstall::win::is_elevated()
@@ -356,6 +359,16 @@ fn run_cli(cli: &Cli) -> ExitCode {
                         eprintln!("install failed: {e}");
                     }
                     return ExitCode::FAILURE;
+                }
+                if cli.wizard_progress {
+                    return gui::run_elevated(gui::ElevatedWork {
+                        opts,
+                        dir: dir_now,
+                        force: cli.force,
+                        chosen,
+                        lang,
+                        log_path,
+                    });
                 }
             }
             match crimsoninstall::install::perform_install_full(
@@ -798,6 +811,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+    #[cfg(not(windows))]
+    if parsed.wizard_progress {
+        return ExitCode::FAILURE;
+    }
     run_cli(&parsed)
 }
 
@@ -961,6 +978,9 @@ mod gui {
         rendered_discarded: usize,
         details_open: bool,
         local_install_running: bool,
+        /// Only the elevated progress window sets this. The normal wizard
+        /// owns the result and app launch at the original user's privilege.
+        worker_result: Option<u8>,
         pending_opts: Option<InstallOptions>,
         log_path: PathBuf,
         elevation_log_before: Option<(u64, std::time::SystemTime)>,
@@ -1208,10 +1228,27 @@ mod gui {
         Some(!data.is_empty() && ask_remove_data(&cfg, &lang, &data))
     }
 
+    pub struct ElevatedWork {
+        pub opts: InstallOptions,
+        pub dir: PathBuf,
+        pub force: bool,
+        pub chosen: Vec<bool>,
+        pub lang: String,
+        pub log_path: PathBuf,
+    }
+
+    pub fn run_elevated(work: ElevatedWork) -> ExitCode {
+        run_window(Some(work))
+    }
+
+    pub fn run() -> ExitCode {
+        run_window(None)
+    }
+
     // LoadIconW / LoadImageW take MAKEINTRESOURCE(1): an integer cast
     // to a pointer, which clippy's dangling-pointer lint misreads.
     #[allow(clippy::manual_dangling_ptr)]
-    pub fn run() -> ExitCode {
+    fn run_window(work: Option<ElevatedWork>) -> ExitCode {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let icc = INITCOMMONCONTROLSEX {
@@ -1299,10 +1336,33 @@ mod gui {
                 &dark as *const i32 as *const c_void,
                 std::mem::size_of::<i32>() as u32,
             );
+            let elevated_worker = work.is_some();
+            if let Some(work) = work {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                let Some(st) = ptr.as_mut() else {
+                    DestroyWindow(hwnd);
+                    return ExitCode::FAILURE;
+                };
+                st.worker_result = Some(1);
+                st.lang = work.lang;
+                st.log_path = work.log_path;
+                st.opt_post = work.chosen;
+                show(&st.view1, false);
+                show(&st.view_l, false);
+                start_install(hwnd, st, work.opts, work.dir, work.force);
+            }
             ShowWindow(hwnd, SW_SHOW);
+            if elevated_worker {
+                SetFocus(GetDlgItem(hwnd, ID_DETAILS));
+            }
             UpdateWindow(hwnd);
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            loop {
+                match GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) {
+                    0 => return ExitCode::from(msg.wParam as u8),
+                    -1 => return ExitCode::FAILURE,
+                    _ => {}
+                }
                 if msg.message == WM_KEYDOWN
                     && msg.wParam == VK_TAB as WPARAM
                     && IsWindowVisible(GetDlgItem(hwnd, ID_DETAILS)) != 0
@@ -1313,7 +1373,6 @@ mod gui {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            ExitCode::SUCCESS
         }
     }
 
@@ -1387,6 +1446,7 @@ mod gui {
             rendered_discarded: 0,
             details_open: false,
             local_install_running: false,
+            worker_result: None,
             pending_opts: None,
             log_path: std::env::temp_dir().join(format!("{}-install.log", cfg.program_name)),
             elevation_log_before: None,
@@ -2325,6 +2385,7 @@ mod gui {
         process: win::ElevatedInstaller,
     ) {
         show_installing(hwnd, st, dir, false);
+        ShowWindow(hwnd, SW_HIDE);
         let target = hwnd as isize;
         std::thread::spawn(move || {
             let mode = cli::elevated_result_mode(process.wait());
@@ -2929,7 +2990,7 @@ mod gui {
                                         .map(|(_, c)| c.id.clone())
                                         .collect::<Vec<_>>(),
                                 )
-                                + " --wizard-result";
+                                + " --wizard-result --wizard-progress";
                             st.elevation_log_before = log_stamp(&st.log_path);
                             if let Some(process) = win::start_elevated_installer(&params) {
                                 await_elevated_install(hwnd, st, &dir, process);
@@ -3227,6 +3288,32 @@ mod gui {
                         set_text(GetDlgItem(hwnd, ID_DETAIL), tr(st, "seeLog"));
                     }
                 }
+                if st.worker_result.is_some() {
+                    st.worker_result = Some(match wparam {
+                        1 => 0,
+                        2 => cli::EXIT_WIZARD_CANCELLED,
+                        3 => cli::EXIT_WIZARD_WARNINGS,
+                        _ => 1,
+                    });
+                    if wparam == 1 || wparam == 2 {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                    // A different administrator may have a separate Temp
+                    // folder. Show the errors here before returning to the
+                    // original wizard, without opening elevated programs.
+                    if !st.details_open {
+                        PostMessageW(hwnd, WM_COMMAND, ID_DETAILS as WPARAM, 0);
+                    }
+                    show_result(hwnd, wparam, st.details_open);
+                    for id in [ID_LAUNCH, ID_OPEN_FOLDER, ID_VIEW_LOG, ID_COPY_LOG] {
+                        ShowWindow(GetDlgItem(hwnd, id), SW_HIDE);
+                    }
+                    if refresh_details(hwnd, st) {
+                        KillTimer(hwnd, DETAILS_TIMER);
+                    }
+                    return 0;
+                }
                 if refresh_details(hwnd, st) {
                     KillTimer(hwnd, DETAILS_TIMER);
                 }
@@ -3242,13 +3329,17 @@ mod gui {
                             set_text(GetDlgItem(hwnd, ID_DETAIL), "");
                         }
                     }
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
                 }
                 0
             }
             WM_DESTROY => {
+                let mut result = 0;
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                 if !ptr.is_null() {
                     let st = Box::from_raw(ptr);
+                    result = st.worker_result.unwrap_or(0);
                     DeleteObject(st.bg_brush);
                     DeleteObject(st.crimson_brush);
                     DeleteObject(st.crimson_shade);
@@ -3259,7 +3350,7 @@ mod gui {
                     }
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
-                PostQuitMessage(0);
+                PostQuitMessage(i32::from(result));
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

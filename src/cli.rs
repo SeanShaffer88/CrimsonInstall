@@ -25,6 +25,8 @@ pub struct Cli {
     pub silent: bool,
     /// Internal: return a distinct result for a completed install with warnings.
     pub wizard_result: bool,
+    /// Internal: show only the progress view in the elevated wizard child.
+    pub wizard_progress: bool,
     pub json: bool,
     pub dry_run: bool,
     pub verbose: u8,
@@ -69,6 +71,7 @@ impl Default for Cli {
             options: InstallOptions::default(),
             silent: false,
             wizard_result: false,
+            wizard_progress: false,
             json: false,
             dry_run: false,
             verbose: 0,
@@ -175,6 +178,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--version" | "-V" => cli.action = Action::Version,
             "--silent" => cli.silent = true,
             "--wizard-result" => cli.wizard_result = true,
+            "--wizard-progress" => cli.wizard_progress = true,
             "--json" => cli.json = true,
             "--dry-run" => cli.dry_run = true,
             "--force" => cli.force = true,
@@ -261,16 +265,32 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         }
         i += 1;
     }
+    if cli.wizard_progress
+        && (cli.action != Action::Install
+            || !cli.wizard_result
+            || !cli.silent
+            || !cli.options.scope.needs_elevation()
+            || cli.dry_run
+            || cli.repair
+            || cli.launch
+            || cli.json
+            || cli.log_path.is_some()
+            || cli.log_to_install_dir)
+    {
+        return Err("invalid internal wizard progress request".into());
+    }
     Ok(cli)
 }
 
 /// Internal hand-off keeps public CLI exit behavior unchanged.
 pub const EXIT_WIZARD_WARNINGS: u8 = 25;
+pub const EXIT_WIZARD_CANCELLED: u8 = 26;
 
 /// Result view modes: completed, completed with warnings, or failed.
 pub fn elevated_result_mode(status: Option<u32>) -> usize {
     match status {
         Some(0) => 1,
+        Some(code) if code == u32::from(EXIT_WIZARD_CANCELLED) => 2,
         Some(code) if code == u32::from(EXIT_WIZARD_WARNINGS) => 3,
         _ => 0,
     }
