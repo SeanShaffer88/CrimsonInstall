@@ -23,6 +23,8 @@ pub struct Cli {
     pub action: Action,
     pub options: InstallOptions,
     pub silent: bool,
+    /// Internal: return a distinct result for a completed install with warnings.
+    pub wizard_result: bool,
     pub json: bool,
     pub dry_run: bool,
     pub verbose: u8,
@@ -66,6 +68,7 @@ impl Default for Cli {
             action: Action::Gui,
             options: InstallOptions::default(),
             silent: false,
+            wizard_result: false,
             json: false,
             dry_run: false,
             verbose: 0,
@@ -171,6 +174,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--help" | "-h" | "/?" => cli.action = Action::Help,
             "--version" | "-V" => cli.action = Action::Version,
             "--silent" => cli.silent = true,
+            "--wizard-result" => cli.wizard_result = true,
             "--json" => cli.json = true,
             "--dry-run" => cli.dry_run = true,
             "--force" => cli.force = true,
@@ -258,6 +262,18 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         i += 1;
     }
     Ok(cli)
+}
+
+/// Internal hand-off keeps public CLI exit behavior unchanged.
+pub const EXIT_WIZARD_WARNINGS: u8 = 25;
+
+/// Result view modes: completed, completed with warnings, or failed.
+pub fn elevated_result_mode(status: Option<u32>) -> usize {
+    match status {
+        Some(0) => 1,
+        Some(code) if code == u32::from(EXIT_WIZARD_WARNINGS) => 3,
+        _ => 0,
+    }
 }
 
 /// Serialize install options back to CLI arguments. Used for the elevated
