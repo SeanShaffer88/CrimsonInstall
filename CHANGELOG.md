@@ -5,6 +5,8 @@ Newest first.
 
 ## [Unreleased]
 
+- **Setup text fits at higher display scales.** The window, text, and buttons grow together. Setup adjusts when you move it to another screen and keeps its controls in view.
+
 - **You can use Setup with the keyboard on every page.** Press Tab and
   Shift+Tab to move between options and buttons. Press Space to select
   or clear an option, and Enter to select a button. Use the arrow keys
