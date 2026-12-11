@@ -296,6 +296,35 @@ fn run_cli(cli: &Cli) -> ExitCode {
                 if cli.wizard_progress && !crimsoninstall::win::is_elevated() {
                     return ExitCode::FAILURE;
                 }
+                // Check the original Windows account before asking a different
+                // administrator to install. The engine checks again before writing.
+                let dir = crimsoninstall::resolve_install_dir(
+                    opts.scope,
+                    cfg.dir_name(),
+                    &local,
+                    &pf,
+                    opts.custom_dir.as_deref(),
+                );
+                let installs = crimsoninstall::install_scope::detect(
+                    &cfg,
+                    &local,
+                    &pf,
+                    Some(&crimsoninstall::win::WinRegistry),
+                    Some(&dir),
+                );
+                if let Some(reason) =
+                    crimsoninstall::install_scope::selection(&installs, opts.scope, &dir).refusal()
+                {
+                    if cli.json {
+                        println!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}",
+                            crimsoninstall::json_escape(reason)
+                        );
+                    } else {
+                        eprintln!("install failed: {reason}");
+                    }
+                    return ExitCode::FAILURE;
+                }
                 if opts.scope.needs_elevation()
                     && !cli.dry_run
                     && !crimsoninstall::win::is_elevated()
@@ -822,6 +851,7 @@ fn main() -> ExitCode {
 mod gui {
     use super::*;
     use crimsoninstall::i18n;
+    use crimsoninstall::install_scope::{self, ExistingInstall, Selection};
     use crimsoninstall::win;
     use crimsoninstall::Scope;
     use std::ffi::c_void;
@@ -859,8 +889,11 @@ mod gui {
     const WM_APP_ELEVATED_DONE: u32 = WM_APP + 13;
 
     const SS_CENTER: u32 = 0x0001;
+    const SS_NOPREFIX: u32 = 0x0080;
     const SS_ENDELLIPSIS: u32 = 0x4000;
     const ID_CONTINUE: i32 = 100;
+    const ID_SCOPE_NOTE: i32 = 298;
+    const ID_SCOPE_SUMMARY: i32 = 299;
     const ID_RADIO_USER: i32 = 200;
     const ID_RADIO_SYSTEM: i32 = 201;
     const ID_EDIT_PATH: i32 = 202;
@@ -994,6 +1027,7 @@ mod gui {
         // collect_options saw every option as off (v0.7.1 fix; the
         // v0.7.0 association master switch had the same bug).
         opt_system_scope: bool,
+        installed: Vec<ExistingInstall>,
         opt_desktop: bool,
         opt_start_menu: bool,
         opt_autostart: bool,
@@ -1031,7 +1065,17 @@ mod gui {
         }
         set(ID_TAGLINE, &cfg.text("tagline", l));
         set(ID_VERSION, &i18n::f(l, "version", &[&cfg.version]));
-        set(ID_CONTINUE, tr(st, "continue"));
+        set(
+            ID_CONTINUE,
+            tr(
+                st,
+                if st.installed.len() == 1 {
+                    "update"
+                } else {
+                    "continue"
+                },
+            ),
+        );
         set(ID_READ_HERE, tr(st, "readLicense"));
         set(ID_LANG, &i18n::f(l, "language", &[i18n::native_name(l)]));
         set(ID_LIC_HEADING, tr(st, "licenseHeading"));
@@ -1062,7 +1106,7 @@ mod gui {
             set(ID_VERBS, &i18n::f(l, "verbs", &[&items.join(", ")]));
         }
         set(ID_BACK, tr(st, "back"));
-        set(ID_INSTALL, tr(st, "install"));
+        set(ID_SCOPE_NOTE, tr(st, "scopeDataNote"));
         set(ID_CANCEL, tr(st, "cancel"));
         set(ID_LAUNCH, tr(st, "launch"));
         set(ID_OPEN_FOLDER, tr(st, "openFolder"));
@@ -1096,6 +1140,7 @@ mod gui {
             };
             set(id, &text);
         }
+        update_scope_controls(hwnd, st);
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 
@@ -1299,7 +1344,7 @@ mod gui {
                 left: 0,
                 top: 0,
                 right: 540,
-                bottom: 430,
+                bottom: 550,
             };
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             AdjustWindowRect(&mut rect, style, 0);
@@ -1421,6 +1466,7 @@ mod gui {
         let tagline_font = make_font(dpi, 11, 400, false);
         let body_font = make_font(dpi, 12, 400, false);
         let button_font = make_font(dpi, 15, 700, false);
+        let installed = known_installs(&cfg, None);
         let mut st = Box::new(State {
             view1: Vec::new(),
             view2: Vec::new(),
@@ -1453,7 +1499,11 @@ mod gui {
             elevation_log_before: None,
             // Checkbox defaults come from installer.toml `default_*`
             // keys; the scope default from `default_scope`.
-            opt_system_scope: cfg.default_scope == Scope::System,
+            opt_system_scope: match installed.as_slice() {
+                [one] => one.scope == Scope::System,
+                _ => cfg.default_scope == Scope::System,
+            },
+            installed,
             opt_desktop: cfg.default_desktop,
             opt_start_menu: cfg.default_start_menu,
             opt_autostart: cfg.default_autostart,
@@ -1711,6 +1761,22 @@ mod gui {
         );
         set_font(browse, body_font);
         // Tooltips (scoped rule: non-standard / icon-only controls).
+        for (id, top, height) in [(ID_SCOPE_NOTE, 161, 49), (ID_SCOPE_SUMMARY, 212, 66)] {
+            let label = make_control(
+                hwnd,
+                "STATIC",
+                "",
+                SS_NOPREFIX,
+                40,
+                top,
+                460,
+                height,
+                id,
+                hinst,
+            );
+            set_font(label, body_font);
+            st.view2.push(label);
+        }
         let chk_desktop = make_control(
             hwnd,
             "BUTTON",
@@ -1835,7 +1901,7 @@ mod gui {
                 *h,
                 std::ptr::null_mut(),
                 40,
-                166 + 30 * k as i32,
+                284 + 30 * k as i32,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER,
@@ -1860,7 +1926,7 @@ mod gui {
             &assoc_text,
             BS_OWNERDRAW as u32,
             40,
-            316,
+            434,
             460,
             22,
             ID_ASSOC,
@@ -1887,7 +1953,7 @@ mod gui {
             format!("Right-click: {}", items.join(", "))
         };
         let verb_line = make_control(
-            hwnd, "STATIC", &verb_text, 0, 40, 338, 460, 22, ID_VERBS, hinst,
+            hwnd, "STATIC", &verb_text, 0, 40, 456, 460, 22, ID_VERBS, hinst,
         );
         set_font(verb_line, body_font);
         if verb_text.is_empty() {
@@ -1895,7 +1961,7 @@ mod gui {
         } else {
             st.view2.push(verb_line);
         }
-        let btn_y = if verb_text.is_empty() { 338 } else { 366 };
+        let btn_y = if verb_text.is_empty() { 456 } else { 484 };
         let back = make_control(
             hwnd,
             "BUTTON",
@@ -2166,16 +2232,132 @@ mod gui {
         st
     }
 
-    unsafe fn update_path_edit(hwnd: HWND, st: &State) {
-        let cfg = config::active().cfg.clone();
-        let scope = if st.opt_system_scope {
+    fn known_installs(
+        cfg: &crimsoninstall::InstallerConfig,
+        selected: Option<&std::path::Path>,
+    ) -> Vec<ExistingInstall> {
+        let (local, pf) = base_dirs();
+        install_scope::detect(cfg, &local, &pf, Some(&win::WinRegistry), selected)
+    }
+
+    fn current_scope(st: &State) -> Scope {
+        if st.opt_system_scope {
             Scope::System
         } else {
             Scope::User
-        };
+        }
+    }
+
+    unsafe fn update_path_edit(hwnd: HWND, st: &State) {
+        let cfg = config::active().cfg.clone();
         let (local, pf) = base_dirs();
-        let dir = crimsoninstall::resolve_install_dir(scope, cfg.dir_name(), &local, &pf, None);
+        let dir = if let [one] = st.installed.as_slice() {
+            one.path.clone()
+        } else {
+            crimsoninstall::resolve_install_dir(
+                current_scope(st),
+                cfg.dir_name(),
+                &local,
+                &pf,
+                None,
+            )
+        };
         set_text(GetDlgItem(hwnd, ID_EDIT_PATH), &dir.to_string_lossy());
+    }
+
+    unsafe fn scope_selection(hwnd: HWND, st: &State) -> (Vec<ExistingInstall>, Selection) {
+        let dir = PathBuf::from(get_text(GetDlgItem(hwnd, ID_EDIT_PATH)));
+        let cfg = config::active().cfg.clone();
+        let installs = known_installs(&cfg, Some(&dir));
+        let decision = install_scope::selection(&installs, current_scope(st), &dir);
+        (installs, decision)
+    }
+
+    unsafe fn update_scope_controls(hwnd: HWND, st: &State) {
+        let (installs, decision) = scope_selection(hwnd, st);
+        let mut lines: Vec<String> = installs
+            .iter()
+            .map(|one| {
+                let scope = tr(
+                    st,
+                    if one.scope == Scope::System {
+                        "installedScopeSystem"
+                    } else {
+                        "installedScopeUser"
+                    },
+                );
+                let version = one
+                    .version
+                    .as_deref()
+                    .unwrap_or_else(|| tr(st, "installedVersionUnknown"));
+                format!("{scope} ({version}): {}", one.path.display())
+            })
+            .collect();
+        if let Some(key) = scope_refusal_key(decision) {
+            lines.push(tr(st, key).to_string());
+        } else if decision == Selection::Update {
+            lines.push(tr(st, "scopeLocked").to_string());
+        }
+        set_text(GetDlgItem(hwnd, ID_SCOPE_SUMMARY), &lines.join("\r\n"));
+        set_text(
+            GetDlgItem(hwnd, ID_INSTALL),
+            tr(
+                st,
+                if decision == Selection::Update {
+                    "update"
+                } else {
+                    "install"
+                },
+            ),
+        );
+
+        // Never expose installing the opposite scope for an existing copy.
+        // The action itself and the install engine also check this policy.
+        if IsWindowVisible(GetDlgItem(hwnd, ID_HEADING2)) != 0 {
+            let only = match st.installed.as_slice() {
+                [one] => Some(one.scope),
+                _ => None,
+            };
+            for (id, scope) in [
+                (ID_RADIO_USER, Scope::User),
+                (ID_RADIO_SYSTEM, Scope::System),
+            ] {
+                ShowWindow(
+                    GetDlgItem(hwnd, id),
+                    if only.is_none() || only == Some(scope) {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            SendMessageW(
+                GetDlgItem(hwnd, ID_EDIT_PATH),
+                windows_sys::Win32::UI::Controls::EM_SETREADONLY,
+                usize::from(only.is_some()),
+                0,
+            );
+            ShowWindow(
+                GetDlgItem(hwnd, ID_BROWSE),
+                if only.is_some() { SW_HIDE } else { SW_SHOW },
+            );
+            ShowWindow(
+                GetDlgItem(hwnd, ID_INSTALL),
+                if decision.refusal().is_some() {
+                    SW_HIDE
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
+    }
+
+    fn scope_refusal_key(decision: Selection) -> Option<&'static str> {
+        match decision {
+            Selection::UseExisting => Some("scopeUseExisting"),
+            Selection::Multiple => Some("scopeBlocked"),
+            _ => None,
+        }
     }
 
     unsafe fn collect_options(hwnd: HWND, st: &State) -> (InstallOptions, PathBuf) {
@@ -2799,21 +2981,31 @@ mod gui {
                 1
             }
             WM_COMMAND => {
-                // Child controls also send notifications while they are being
-                // created, before the parent has installed its State.
-                if lparam != 0 && wparam >> 16 != 0 {
+                // Child controls send notifications before State exists.
+                // An actual path edit also needs its focus-exit notification.
+                let id = (wparam & 0xFFFF) as i32;
+                let code = (wparam >> 16) as u32;
+                if lparam != 0 && code != 0 && !(id == ID_EDIT_PATH && code == EN_KILLFOCUS) {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
-                let id = (wparam & 0xFFFF) as i32;
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
                 let Some(st) = ptr.as_mut() else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
                 match id {
                     ID_CONTINUE => {
+                        let cfg = config::active().cfg.clone();
+                        let was_known = !st.installed.is_empty();
+                        st.installed = known_installs(&cfg, None);
+                        if let [one] = st.installed.as_slice() {
+                            st.opt_system_scope = one.scope == Scope::System;
+                        }
+                        if was_known || !st.installed.is_empty() {
+                            update_path_edit(hwnd, st);
+                        }
                         show(&st.view1, false);
                         show(&st.view2, true);
-                        let cfg = config::active().cfg.clone();
+                        update_scope_controls(hwnd, st);
                         if !cfg.show_autostart {
                             ShowWindow(GetDlgItem(hwnd, ID_CHK_AUTOSTART), SW_HIDE);
                         }
@@ -2828,6 +3020,11 @@ mod gui {
                     ID_BACK => {
                         show(&st.view2, false);
                         show(&st.view1, true);
+                        apply_texts(hwnd, st);
+                        0
+                    }
+                    ID_EDIT_PATH if code == EN_KILLFOCUS => {
+                        update_scope_controls(hwnd, st);
                         0
                     }
                     ID_RADIO_USER | ID_RADIO_SYSTEM => {
@@ -2837,7 +3034,17 @@ mod gui {
                         st.opt_system_scope = id == ID_RADIO_SYSTEM;
                         InvalidateRect(GetDlgItem(hwnd, ID_RADIO_USER), std::ptr::null(), 1);
                         InvalidateRect(GetDlgItem(hwnd, ID_RADIO_SYSTEM), std::ptr::null(), 1);
-                        update_path_edit(hwnd, st);
+                        if st.installed.is_empty() {
+                            let current = PathBuf::from(get_text(GetDlgItem(hwnd, ID_EDIT_PATH)));
+                            let cfg = config::active().cfg.clone();
+                            let installed = known_installs(&cfg, Some(&current));
+                            if install_scope::selection(&installed, current_scope(st), &current)
+                                != Selection::Update
+                            {
+                                update_path_edit(hwnd, st);
+                            }
+                        }
+                        update_scope_controls(hwnd, st);
                         0
                     }
                     ID_CHK_DESKTOP | ID_CHK_STARTMENU | ID_CHK_AUTOSTART | ID_CHK_TRAY
@@ -2926,6 +3133,7 @@ mod gui {
                                 let s = s.trim_end_matches('\0');
                                 if !s.is_empty() {
                                     set_text(GetDlgItem(hwnd, ID_EDIT_PATH), s);
+                                    update_scope_controls(hwnd, st);
                                 }
                             }
                         }
@@ -2945,6 +3153,19 @@ mod gui {
                         0
                     }
                     ID_INSTALL => {
+                        let (_, selection) = scope_selection(hwnd, st);
+                        if let Some(key) = scope_refusal_key(selection) {
+                            let note = w(tr(st, key));
+                            let caption = w(tr(st, "setup"));
+                            MessageBoxW(
+                                hwnd,
+                                note.as_ptr(),
+                                caption.as_ptr(),
+                                MB_OK | MB_ICONERROR,
+                            );
+                            update_scope_controls(hwnd, st);
+                            return 0;
+                        }
                         let (opts, dir) = collect_options(hwnd, st);
                         let cfg = config::active().cfg.clone();
                         // Minimum Windows build gate.

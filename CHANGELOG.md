@@ -16,6 +16,10 @@ Newest first.
   after you give Windows permission. The first Setup window shows the
   result. If you open the app there, it uses your original Windows permissions.
 
+- **Setup updates the copy you already have.** It shows the installed
+  version and folder. To change who can use the app, uninstall the
+  current copy first. Setup does not move app data.
+
 ## [0.15.0] - 2026-12-09
 
 - **Uninstall tasks now run.** The `Uninstall.exe` copy placed at
