@@ -145,6 +145,8 @@ fn dry_run_install_touches_nothing() {
     let target = root.join("target");
     let opts = InstallOptions {
         custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let blob = pack_archive(&[("Widget.exe".to_string(), b"w".to_vec())]);
@@ -193,6 +195,8 @@ fn cancel_mid_install_leaves_no_partial_state() {
     };
     let opts = InstallOptions {
         custom_dir: Some(target.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let mut log = InstallLog::new(None);
@@ -238,6 +242,8 @@ fn collision_and_space_checks() {
     let blob = pack_archive(&[("Widget.exe".to_string(), b"w".to_vec())]);
     let opts = InstallOptions {
         custom_dir: Some(foreign.clone()),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let mut log = InstallLog::new(None);
@@ -284,6 +290,8 @@ fn collision_and_space_checks() {
     let target2 = root.join("t2");
     let opts2 = InstallOptions {
         custom_dir: Some(target2),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let res2 = perform_install_full(
@@ -417,6 +425,8 @@ fn progress_callback_reports_files_and_bytes() {
     ]);
     let opts = InstallOptions {
         custom_dir: Some(target),
+        desktop_shortcut: false,
+        start_menu_shortcut: false,
         ..InstallOptions::default()
     };
     let mut seen: Vec<String> = Vec::new();
