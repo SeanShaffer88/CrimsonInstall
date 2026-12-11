@@ -13,6 +13,7 @@ jobs:
     # Best-effort until a runner image ships the MSVC ARM64 workload:
     # the release still succeeds without the arm64 asset.
     continue-on-error: true
+    timeout-minutes: 12
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -69,7 +70,8 @@ jobs:
           path: dist/*
 
   stage:
-    needs: build-linux
+    needs: [build-linux, build-arm64]
+    if: ${{ always() && needs.build-linux.result == 'success' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -87,7 +89,6 @@ jobs:
         with:
           name: arm64-dist
           path: dist
-          if-no-files-found: ignore
       - name: Stage dist (scripts/build-release.ps1)
         shell: pwsh
         run: |
