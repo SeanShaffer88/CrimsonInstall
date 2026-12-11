@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, CreateFontW, DeleteObject, RemoveFontMemResourceEx, DEFAULT_CHARSET,
     HFONT,
@@ -42,29 +42,50 @@ impl SetupFonts {
                 std::ptr::addr_of_mut!(count),
             )
         });
-        let system = [
-            (14, 600, SEGOE_UI),
-            (32, 700, SEGOE_UI),
-            (11, 400, SEGOE_UI),
-            (12, 400, SEGOE_UI),
-            (15, 700, SEGOE_UI),
-        ]
-        .map(|(pt, weight, face)| font(dpi, pt, weight, face));
-        let branded = resources.iter().all(|handle| !handle.is_null()).then(|| {
-            [
-                (14, 600, BARLOW_FACE),
-                (32, 600, BARLOW_FACE),
-                (11, 400, SOURCE_FACE),
-                (12, 400, SOURCE_FACE),
-                (15, 600, SOURCE_SEMIBOLD_FACE),
-            ]
-            .map(|(pt, weight, face)| font(dpi, pt, weight, face))
-        });
+        let (system, branded) = build_fonts(dpi, resources.iter().all(|h| !h.is_null()));
         Self {
             system,
             branded,
             resources,
         }
+    }
+
+    pub(super) unsafe fn rescale(&mut self, dpi: u32, controls: &[(HWND, RECT)]) {
+        // Resize the instances, not the font resources. Keep each control's
+        // existing role and script fallback (including a focused edit).
+        let (system, branded) = build_fonts(dpi, self.branded.is_some());
+        if system
+            .iter()
+            .chain(branded.iter().flatten())
+            .any(|h| h.is_null())
+        {
+            delete_fonts(&system, &branded);
+            return;
+        }
+        for &(child, _) in controls {
+            let current = SendMessageW(child, WM_GETFONT, 0, 0) as HFONT;
+            if current.is_null() {
+                continue;
+            }
+            let next = self
+                .system
+                .iter()
+                .position(|&h| h == current)
+                .map(|i| system[i])
+                .or_else(|| {
+                    self.branded
+                        .as_ref()?
+                        .iter()
+                        .position(|&h| h == current)
+                        .map(|i| branded.as_ref().map_or(system[i], |f| f[i]))
+                });
+            if let Some(next) = next {
+                SendMessageW(child, WM_SETFONT, next as usize, 0);
+            }
+        }
+        delete_fonts(&self.system, &self.branded);
+        self.system = system;
+        self.branded = branded;
     }
 
     fn roles(&self, language: &str, high_contrast: bool) -> &Roles {
@@ -107,11 +128,7 @@ impl SetupFonts {
 impl Drop for SetupFonts {
     fn drop(&mut self) {
         unsafe {
-            for font in self.system.iter().chain(self.branded.iter().flatten()) {
-                if !font.is_null() {
-                    DeleteObject(*font);
-                }
-            }
+            delete_fonts(&self.system, &self.branded);
             for handle in self.resources {
                 if !handle.is_null() {
                     RemoveFontMemResourceEx(handle);
@@ -119,6 +136,36 @@ impl Drop for SetupFonts {
             }
         }
     }
+}
+
+unsafe fn delete_fonts(system: &Roles, branded: &Option<Roles>) {
+    for font in system.iter().chain(branded.iter().flatten()) {
+        if !font.is_null() {
+            DeleteObject(*font);
+        }
+    }
+}
+
+unsafe fn build_fonts(dpi: u32, has_branded: bool) -> (Roles, Option<Roles>) {
+    let system = [
+        (14, 600, SEGOE_UI),
+        (32, 700, SEGOE_UI),
+        (11, 400, SEGOE_UI),
+        (12, 400, SEGOE_UI),
+        (15, 700, SEGOE_UI),
+    ]
+    .map(|(pt, weight, face)| font(dpi, pt, weight, face));
+    let branded = has_branded.then(|| {
+        [
+            (14, 600, BARLOW_FACE),
+            (32, 600, BARLOW_FACE),
+            (11, 400, SOURCE_FACE),
+            (12, 400, SOURCE_FACE),
+            (15, 600, SOURCE_SEMIBOLD_FACE),
+        ]
+        .map(|(pt, weight, face)| font(dpi, pt, weight, face))
+    });
+    (system, branded)
 }
 
 unsafe fn font(dpi: u32, pt: i32, weight: i32, face: &str) -> HFONT {
@@ -157,7 +204,7 @@ mod tests {
         };
 
         unsafe {
-            let fonts = SetupFonts::load(96);
+            let mut fonts = SetupFonts::load(96);
             let child_class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
             let module = GetModuleHandleW(null_mut());
             let make = |parent, id, style| {
@@ -196,6 +243,19 @@ mod tests {
                     fonts.system[0]
                 };
                 assert_eq!(SendMessageW(heading, WM_GETFONT, 0, 0) as HFONT, wanted);
+                assert_eq!(
+                    SendMessageW(path, WM_GETFONT, 0, 0) as HFONT,
+                    fonts.system[3]
+                );
+            }
+            let controls = super::super::setup_layout::capture_children(root);
+            fonts.apply(root, "en", false, &[2]);
+            for dpi in [144, 192, 96] {
+                fonts.rescale(dpi, &controls);
+                assert_eq!(
+                    SendMessageW(heading, WM_GETFONT, 0, 0) as HFONT,
+                    fonts.roles("en", false)[0]
+                );
                 assert_eq!(
                     SendMessageW(path, WM_GETFONT, 0, 0) as HFONT,
                     fonts.system[3]

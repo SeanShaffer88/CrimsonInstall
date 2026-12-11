@@ -8,6 +8,8 @@
 
 #[cfg(windows)]
 mod setup_fonts;
+#[cfg(windows)]
+mod setup_layout;
 
 use crimsoninstall::cli::{self, Action, Cli};
 use crimsoninstall::config;
@@ -860,6 +862,7 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 mod gui {
+    use super::setup_layout::{self, scale, BASE_DPI};
     use super::*;
     use crimsoninstall::i18n;
     use crimsoninstall::install_scope::{self, ExistingInstall, Selection};
@@ -1023,6 +1026,8 @@ mod gui {
         surface_brush: HBRUSH,
         border_brush: HBRUSH,
         fonts: super::setup_fonts::SetupFonts,
+        layout_dpi: u32,
+        logical_controls: Vec<(HWND, RECT)>,
         install_dir: PathBuf,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         progress_slot:
@@ -1065,6 +1070,95 @@ mod gui {
         opt_comp: Vec<bool>,
         /// (component index, control id) for the components with a checkbox.
         comp_ids: Vec<(usize, i32)>,
+    }
+
+    #[test]
+    fn dpi_change_resizes_existing_controls_and_preserves_choices() {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, DT_CALCRECT};
+        use windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
+
+        unsafe {
+            let awareness =
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name = w("CrimsonInstallDpiTest");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_PROGRESS_CLASS,
+            };
+            InitCommonControlsEx(&icc);
+            assert_ne!(RegisterClassW(&class), 0);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                w("Setup check").as_ptr(),
+                setup_layout::STYLE,
+                0,
+                0,
+                550,
+                600,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let title = GetDlgItem(hwnd, ID_TITLE);
+            let check = GetDlgItem(hwnd, ID_CHK_DESKTOP);
+            let choice = SendMessageW(check, BM_GETCHECK, 0, 0);
+            let mut target: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(hwnd, &mut target), 0);
+            let title_text = w(&get_text(title));
+            for requested in [144u32, 192, 96] {
+                let (effective, expected) =
+                    setup_layout::placement(target, Some(target), requested);
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    (requested | (requested << 16)) as WPARAM,
+                    &target as *const RECT as LPARAM,
+                );
+                let mut actual: RECT = std::mem::zeroed();
+                assert_ne!(GetWindowRect(hwnd, &mut actual), 0);
+                assert_eq!(actual.right - actual.left, expected.right - expected.left);
+                assert_eq!(actual.bottom - actual.top, expected.bottom - expected.top);
+                assert_eq!(GetDlgItem(hwnd, ID_TITLE), title);
+                assert_eq!(GetDlgItem(hwnd, ID_CHK_DESKTOP), check);
+                assert_eq!(SendMessageW(check, BM_GETCHECK, 0, 0), choice);
+                let mut title_box: RECT = std::mem::zeroed();
+                assert_ne!(GetWindowRect(title, &mut title_box), 0);
+                assert_eq!(title_box.bottom - title_box.top, scale(58, effective));
+                let dc = GetDC(title);
+                let old = SelectObject(dc, SendMessageW(title, WM_GETFONT, 0, 0) as HFONT);
+                let mut measure = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1000,
+                    bottom: 0,
+                };
+                let height = DrawTextW(
+                    dc,
+                    title_text.as_ptr(),
+                    (title_text.len() - 1) as i32,
+                    &mut measure,
+                    DT_CALCRECT | DT_SINGLELINE,
+                );
+                SelectObject(dc, old);
+                ReleaseDC(title, dc);
+                assert!(height > 0 && height <= title_box.bottom - title_box.top);
+            }
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinst);
+            if !awareness.is_null() {
+                SetThreadDpiAwarenessContext(awareness);
+            }
+        }
     }
 
     fn tr(st: &State, key: &str) -> &'static str {
@@ -1358,8 +1452,9 @@ mod gui {
             .map(|i| st.post_found.get(i).map(Option::is_some).unwrap_or(false))
             .unwrap_or(false);
         if !found {
+            let px = |value| scale(value, st.layout_dpi).max(1);
             let checked = choice_checked(st, id);
-            let glyph = 20;
+            let glyph = scale(20, st.layout_dpi);
             let top = cd.rc.top + (cd.rc.bottom - cd.rc.top - glyph) / 2;
             let g = RECT {
                 left: cd.rc.left,
@@ -1368,7 +1463,7 @@ mod gui {
                 bottom: top + glyph,
             };
             if id == ID_RADIO_USER || id == ID_RADIO_SYSTEM {
-                let pen = CreatePen(PS_SOLID, 2, outline);
+                let pen = CreatePen(PS_SOLID, px(2), outline);
                 let old_pen = SelectObject(hdc, pen);
                 let old_brush = SelectObject(hdc, bg_brush);
                 Ellipse(hdc, g.left, g.top, g.right, g.bottom);
@@ -1377,7 +1472,7 @@ mod gui {
                 DeleteObject(pen);
                 if checked {
                     // Selected dot, with a contrasting edge.
-                    let pen2 = CreatePen(PS_SOLID, 1, fg);
+                    let pen2 = CreatePen(PS_SOLID, px(1), fg);
                     let old_pen2 = SelectObject(hdc, pen2);
                     let old_brush2 = SelectObject(
                         hdc,
@@ -1387,14 +1482,20 @@ mod gui {
                             st.crimson_brush
                         },
                     );
-                    Ellipse(hdc, g.left + 5, g.top + 5, g.right - 5, g.bottom - 5);
+                    Ellipse(
+                        hdc,
+                        g.left + px(5),
+                        g.top + px(5),
+                        g.right - px(5),
+                        g.bottom - px(5),
+                    );
                     SelectObject(hdc, old_brush2);
                     SelectObject(hdc, old_pen2);
                     DeleteObject(pen2);
                 }
             } else if checked {
                 // Filled box with a contrasting check mark.
-                let pen = CreatePen(PS_SOLID, 1, if contrast { fg } else { CRIMSON });
+                let pen = CreatePen(PS_SOLID, px(1), if contrast { fg } else { CRIMSON });
                 let old_pen = SelectObject(hdc, pen);
                 let old_brush =
                     SelectObject(hdc, if contrast { bg_brush } else { st.crimson_brush });
@@ -1402,15 +1503,15 @@ mod gui {
                 SelectObject(hdc, old_brush);
                 SelectObject(hdc, old_pen);
                 DeleteObject(pen);
-                let pen2 = CreatePen(PS_SOLID, 2, fg);
+                let pen2 = CreatePen(PS_SOLID, px(2), fg);
                 let old_pen2 = SelectObject(hdc, pen2);
-                MoveToEx(hdc, g.left + 4, g.top + 10, std::ptr::null_mut());
-                LineTo(hdc, g.left + 8, g.top + 15);
-                LineTo(hdc, g.left + 16, g.top + 5);
+                MoveToEx(hdc, g.left + px(4), g.top + px(10), std::ptr::null_mut());
+                LineTo(hdc, g.left + px(8), g.top + px(15));
+                LineTo(hdc, g.left + px(16), g.top + px(5));
                 SelectObject(hdc, old_pen2);
                 DeleteObject(pen2);
             } else {
-                let pen = CreatePen(PS_SOLID, 2, outline);
+                let pen = CreatePen(PS_SOLID, px(2), outline);
                 let old_pen = SelectObject(hdc, pen);
                 let old_brush = SelectObject(hdc, bg_brush);
                 Rectangle(hdc, g.left, g.top, g.right, g.bottom);
@@ -1418,7 +1519,7 @@ mod gui {
                 SelectObject(hdc, old_pen);
                 DeleteObject(pen);
             }
-            rc.left += glyph + 10;
+            rc.left += glyph + scale(10, st.layout_dpi);
         }
         let previous_font = select_control_font(hdc, ctl);
         DrawTextW(
@@ -1575,10 +1676,10 @@ mod gui {
             let mut rect = RECT {
                 left: 0,
                 top: 0,
-                right: 540,
-                bottom: 550,
+                right: setup_layout::LOGICAL_WIDTH,
+                bottom: setup_layout::LOGICAL_HEIGHT,
             };
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let style = setup_layout::STYLE;
             AdjustWindowRect(&mut rect, style, 0);
             let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let (ww, hh) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -1599,6 +1700,7 @@ mod gui {
             if hwnd.is_null() {
                 return ExitCode::FAILURE;
             }
+            relayout(hwnd, GetDpiForWindow(hwnd), None);
             if !hicon.is_null() {
                 SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, hicon as LPARAM);
             }
@@ -1655,6 +1757,42 @@ mod gui {
         }
     }
 
+    unsafe fn relayout(hwnd: HWND, dpi: u32, suggested: Option<RECT>) {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+        let Some(st) = ptr.as_mut() else { return };
+        let mut current: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut current) == 0 {
+            return;
+        }
+        let (effective, bounds) = setup_layout::placement(current, suggested, dpi);
+        let position = SWP_NOZORDER | SWP_NOACTIVATE;
+        if effective != st.layout_dpi {
+            st.layout_dpi = effective;
+            st.fonts.rescale(effective, &st.logical_controls);
+            for &(child, rect) in &st.logical_controls {
+                SetWindowPos(
+                    child,
+                    std::ptr::null_mut(),
+                    scale(rect.left, effective),
+                    scale(rect.top, effective),
+                    scale(rect.right - rect.left, effective),
+                    scale(rect.bottom - rect.top, effective),
+                    position,
+                );
+            }
+        }
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            position,
+        );
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+
     unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) -> Box<State> {
         let cfg = config::active().cfg.clone();
         let bg_brush = CreateSolidBrush(BG);
@@ -1664,15 +1802,7 @@ mod gui {
         let border_brush = CreateSolidBrush(GRAY);
         // v0.1.1: all text ~+35% over v0.1.0 (title was ~22pt effective,
         // everything else the ~9pt DEFAULT_GUI_FONT).
-        let dpi = {
-            let d = GetDpiForWindow(hwnd);
-            if d == 0 {
-                96
-            } else {
-                d
-            }
-        };
-        let fonts = super::setup_fonts::SetupFonts::load(dpi);
+        let fonts = super::setup_fonts::SetupFonts::load(BASE_DPI);
         let [header_font, title_font, tagline_font, body_font, button_font] = fonts.system;
         let installed = known_installs(&cfg, None);
         let mut st = Box::new(State {
@@ -1687,6 +1817,8 @@ mod gui {
             surface_brush,
             border_brush,
             fonts,
+            layout_dpi: BASE_DPI,
+            logical_controls: Vec::new(),
             install_dir: PathBuf::new(),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             progress_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -2439,6 +2571,7 @@ mod gui {
         show(&st.view_w, false);
         apply_texts(hwnd, &st);
         sync_choices(hwnd, &st);
+        st.logical_controls = setup_layout::capture_children(hwnd);
         st
     }
 
@@ -2932,6 +3065,11 @@ mod gui {
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_DPICHANGED => {
+                let suggested = (lparam as *const RECT).as_ref().copied();
+                relayout(hwnd, (wparam & 0xffff) as u32, suggested);
+                0
+            }
             WM_CTLCOLORSTATIC => {
                 if high_contrast() {
                     // Follow the system high-contrast palette instead of
@@ -3065,8 +3203,7 @@ mod gui {
                         } else {
                             FillRect(dis.hDC, &dis.rcItem, st.crimson_brush);
                             let lip = RECT {
-                                top: dis.rcItem.bottom
-                                    - ((GetDpiForWindow(hwnd) * 4 / 96) as i32).max(2),
+                                top: dis.rcItem.bottom - scale(4, st.layout_dpi).max(1),
                                 ..dis.rcItem
                             };
                             FillRect(dis.hDC, &lip, st.crimson_shade);
