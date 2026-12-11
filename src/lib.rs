@@ -13,6 +13,7 @@ pub mod config;
 pub mod deflate;
 pub mod i18n;
 pub mod install;
+pub mod install_scope;
 pub mod paf;
 pub mod peres;
 pub mod update;

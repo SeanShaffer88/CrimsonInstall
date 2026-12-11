@@ -15,6 +15,10 @@ Newest first.
 - **Setup shows the result of an install for all users.** The window
   stays open until the install completes or fails.
 
+- **Setup updates the copy you already have.** It shows the installed
+  version and folder. To change who can use the app, uninstall the
+  current copy first. Setup does not move app data.
+
 ## [0.15.0] - 2026-12-09
 
 - **Uninstall tasks now run.** The `Uninstall.exe` copy placed at

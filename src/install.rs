@@ -550,6 +550,22 @@ pub fn perform_install_full(
         (None, None) => None,
     };
 
+    #[cfg(windows)]
+    {
+        let installs = crate::install_scope::detect(
+            cfg,
+            local_app_data,
+            program_files,
+            store.as_deref(),
+            Some(&dir),
+        );
+        if let Some(reason) = crate::install_scope::selection(&installs, opts.scope, &dir).refusal()
+        {
+            log.line(reason);
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
+        }
+    }
+
     // The prior install record, when the target is an existing install
     // of ours: its association records feed the upgrade carry-forward
     // and its version feeds the upgrade/reinstall/downgrade decision.
