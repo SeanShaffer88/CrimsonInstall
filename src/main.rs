@@ -2737,8 +2737,16 @@ mod gui {
                 1
             }
             WM_COMMAND => {
+                // Child controls also send notifications while they are being
+                // created, before the parent has installed its State.
+                if lparam != 0 && wparam >> 16 != 0 {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
                 let id = (wparam & 0xFFFF) as i32;
-                let st = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                let Some(st) = ptr.as_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
                 match id {
                     ID_CONTINUE => {
                         show(&st.view1, false);
