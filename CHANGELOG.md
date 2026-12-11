@@ -12,6 +12,8 @@ Newest first.
   current messages or select text to copy it.
 - **Setup uses a dark crimson accent.** Buttons use white text and show
   a border when you select them with the keyboard.
+- **Setup shows the result of an install for all users.** The window
+  stays open until the install completes or fails.
 
 ## [0.15.0] - 2026-12-09
 

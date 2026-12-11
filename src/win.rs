@@ -8,7 +8,7 @@ use crate::{InstallerConfig, Scope};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
@@ -22,10 +22,12 @@ use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
     REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
+};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath,
-    ShellExecuteW,
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 
 // windows-sys ships functions and constants but no COM interface method
@@ -380,6 +382,57 @@ pub fn relaunch_elevated(params: &str) -> bool {
     match std::env::current_exe() {
         Ok(exe) => shell_execute("runas", &exe, params),
         Err(_) => false,
+    }
+}
+
+/// Owns the elevated child's handle. Store its value as an integer so the
+/// background waiter can take ownership without borrowing GUI state.
+pub struct ElevatedInstaller(usize);
+
+impl ElevatedInstaller {
+    /// Shell execution success only means that the child started. The real
+    /// install result is its exit status after its process is signaled.
+    pub fn wait(self) -> Option<u32> {
+        let handle = self.0 as HANDLE;
+        let mut code = 0;
+        unsafe {
+            if WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0
+                && GetExitCodeProcess(handle, &mut code) != 0
+            {
+                Some(code)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ElevatedInstaller {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
+/// Run the selected system install with UAC while keeping the wizard in the
+/// original user's process. Never launch the installed app from this child.
+pub fn start_elevated_installer(params: &str) -> Option<ElevatedInstaller> {
+    let exe = std::env::current_exe().ok()?;
+    let verb = wide("runas");
+    let file = wide_path(&exe);
+    let arguments = wide(params);
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = arguments.as_ptr();
+        info.nShow = 1;
+        if ShellExecuteExW(&mut info) != 0 && !info.hProcess.is_null() {
+            Some(ElevatedInstaller(info.hProcess as usize))
+        } else {
+            None
+        }
     }
 }
 
