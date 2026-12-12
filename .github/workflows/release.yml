@@ -5,8 +5,18 @@ on:
     tags:
       - "v*"
 
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing stable release tag (for example v0.16.1)"
+        required: true
+        type: string
+
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 jobs:
   build-arm64:
@@ -17,6 +27,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Check tag and source version
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw 'Use an existing stable release tag.'
+          }
+          $source = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$source" -cne $env:RELEASE_TAG) { throw 'Source version does not match the selected tag.' }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-pc-windows-msvc
@@ -52,6 +72,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Check tag and source version
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw 'Use an existing stable release tag.'
+          }
+          $source = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$source" -cne $env:RELEASE_TAG) { throw 'Source version does not match the selected tag.' }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -75,6 +105,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Check tag and source version
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw 'Use an existing stable release tag.'
+          }
+          $source = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$source" -cne $env:RELEASE_TAG) { throw 'Source version does not match the selected tag.' }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
@@ -93,14 +133,14 @@ jobs:
         shell: pwsh
         run: |
           scripts/build-release.ps1
-          $setup = Get-Item -Path "dist/CrimsonInstall-${{ github.ref_name }}-x64-Setup.exe"
+          $setup = Get-Item -Path ("dist/CrimsonInstall-{0}-x64-Setup.exe" -f $env:RELEASE_TAG)
           ./scripts/verify-setup-resources.ps1 -Path $setup.FullName -Machine x64
           Add-Content dist/SHA256SUMS.txt (Get-Content dist/linux-sha256.txt) -Encoding ascii
           if (Test-Path dist/arm64-sha256.txt) { Add-Content dist/SHA256SUMS.txt (Get-Content dist/arm64-sha256.txt) -Encoding ascii }
       - name: Extract release notes (this version's CHANGELOG section only)
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".Substring(1)
+          $version = $env:RELEASE_TAG.Substring(1)
           $capture = $false
           $notes = New-Object System.Collections.Generic.List[string]
           foreach ($line in Get-Content CHANGELOG.md) {
@@ -116,7 +156,8 @@ jobs:
       - name: Create GitHub release with staged assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          name: CrimsonInstall ${{ github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: CrimsonInstall ${{ env.RELEASE_TAG }}
           body_path: release-notes.md
           files: |
             dist/CrimsonInstall-*-Setup.exe
