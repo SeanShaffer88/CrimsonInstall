@@ -66,16 +66,17 @@ exercise different code paths and different registry roots.
 
 ## Run 2 — uninstall (Account A)
 
-1. Start `Uninstall.exe` from the install folder with no arguments.
-   **Expected:** a confirmation listing what WILL be removed (install
-   dir + file count, shortcuts, registry entry, autostart entry) and
-   what will NOT (files outside the install dir, user data elsewhere).
-2. Confirm. Then run the script with `-Uninstall` already done manually,
-   or let the script drive it:
-   `... field-verify.ps1 -Program <Program> -Scope user -Installer <Setup-exe> -Uninstall`
-   **Expected:** install dir gone, shortcuts gone, Apps & Features entry
-   gone, Run value gone. `Uninstall.exe` schedules its own deletion at
-   reboot — if it alone remains, reboot and confirm the folder is gone.
+1. In a disposable install, create a separate test file at the top of
+   the install folder and in one folder that also contains installed
+   files. Start `Uninstall.exe` with no arguments. Confirm the app,
+   location, and shortcut removal in the prompt.
+2. Confirm. The installed files, shortcuts, Apps & Features entry, and
+   Run value are gone. The two test files must match their original
+   contents. If the running `Uninstall.exe` cannot remove itself, it is
+   scheduled for deletion at the next restart.
+3. In another disposable install, move `install.json` out of the app
+   folder. Run Uninstall. It must stop and leave the installed files
+   in place.
 
 ## Run 3 — system install (Account B, administrator)
 

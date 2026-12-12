@@ -256,8 +256,9 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.16.0. Setup scales its controls and text together, shows real install
-progress, and is easier to use with a keyboard or screen reader.
+v0.16.1. Uninstall keeps files that Setup did not install. If the
+installed-file list is missing or damaged, use Setup to repair the app.
+Setup scales its controls and text together and shows real install progress.
 The installer has been field-verified on a real Windows PC —
 install, UAC elevation, shortcuts, file associations, uninstall, failed-upgrade
 restore, components, task phases, and the update channel (run-sheet runs 1–10)
@@ -284,7 +285,7 @@ Everything the window can do can be done from the command line:
 |---|---|
 | *(no args)* | Open the installer window |
 | `--install` | Install without the window |
-| `--uninstall` | Remove the installed program |
+| `--uninstall` | Remove the recorded installed files and keep other files |
 | `--clean` | Same as `--uninstall` (also removes data folders) |
 | `--keep-data` | On uninstall/clean, keep the program's data folders |
 | `--components a,b` | Install only these `[[component]]`s (default: config defaults) |

@@ -1,6 +1,6 @@
 [package]
 name = "crimsoninstall"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2021"
 description = "Reusable native Windows custom installer template (charcoal + crimson)"
 license = "MIT"
