@@ -1,6 +1,6 @@
 //! A normal uninstall removes the installed payload, not the selected folder.
 use crimsoninstall::install::{
-    perform_install, perform_uninstall_store, InstallLog, InstallOptions,
+    perform_install_full, perform_uninstall_store, InstallCtx, InstallLog, InstallOptions,
 };
 use crimsoninstall::{pack_archive, parse_config, InstallerConfig, MemoryRegistry, Scope};
 use std::fs;
@@ -48,14 +48,17 @@ impl Fixture {
             start_menu_shortcut: false,
             ..InstallOptions::default()
         };
-        perform_install(
+        perform_install_full(
             &self.cfg,
             &opts,
             &archive,
             &self.base,
             &self.base,
             &stub,
-            false,
+            InstallCtx {
+                registry: Some(&mut MemoryRegistry::new()),
+                ..InstallCtx::default()
+            },
             &mut InstallLog::new(None),
         )
         .unwrap();

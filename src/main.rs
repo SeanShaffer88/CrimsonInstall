@@ -31,16 +31,27 @@ fn self_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crimsoninstall.exe"))
 }
 
-/// If we are running as the copied `Uninstall.exe` inside an install dir
-/// (it contains install.json), that dir is the uninstall target.
+/// A copied uninstaller belongs to its own directory. If its record is
+/// missing, refuse there instead of falling back to another installation.
 fn self_install_dir() -> Option<PathBuf> {
-    let exe = self_exe();
-    let parent = exe.parent()?;
-    if parent.join("install.json").exists() {
-        Some(parent.to_path_buf())
-    } else {
-        None
-    }
+    copied_uninstaller_dir(&self_exe())
+}
+
+fn copied_uninstaller_dir(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.file_name()?
+        .eq_ignore_ascii_case("Uninstall.exe")
+        .then(|| exe.parent().map(std::path::Path::to_path_buf))
+        .flatten()
+}
+
+#[test]
+fn copied_uninstaller_stays_in_its_own_directory_even_without_a_record() {
+    let directory = std::path::Path::new("isolated-install");
+    assert_eq!(
+        copied_uninstaller_dir(&directory.join("Uninstall.exe")).as_deref(),
+        Some(directory)
+    );
+    assert!(copied_uninstaller_dir(&directory.join("Setup.exe")).is_none());
 }
 
 fn session_log_path(cli: &Cli, cfg: &crimsoninstall::InstallerConfig) -> PathBuf {
