@@ -569,14 +569,23 @@ fn run_cli(cli: &Cli) -> ExitCode {
             }
             let log_path = session_log_path(cli, &cfg);
             let mut log = InstallLog::new(Some(log_path));
-            let plan_dir = crimsoninstall::install::uninstall_plan(
+            let plan = crimsoninstall::install::uninstall_plan(
                 &cfg,
                 opts2.scope,
                 &local,
                 &pf,
                 opts2.custom_dir.as_deref(),
-            )
-            .install_dir;
+            );
+            if !plan.has_record {
+                let error = "Cannot verify the installed files. Use Setup to repair the installation before you remove it.";
+                if cli.json {
+                    println!("{{\"ok\":false,\"error\":\"{error}\"}}");
+                } else {
+                    eprintln!("{error}");
+                }
+                return ExitCode::FAILURE;
+            }
+            let plan_dir = plan.install_dir;
             #[cfg(windows)]
             if let Err(e) = stop_running_copies(&cfg, &plan_dir, &mut log) {
                 eprintln!("uninstall failed: {e}");
@@ -1594,12 +1603,25 @@ mod gui {
         let lang = super::recorded_language(&plan.install_dir)
             .unwrap_or_else(|| super::initial_lang(&cfg, None));
         let caption = i18n::f(&lang, "uninstallTitle", &[&cfg.program_name]);
+        if !plan.has_record {
+            let text = i18n::f(&lang, "uninstallRecordUnavailable", &[]);
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    w(&text).as_ptr(),
+                    w(&caption).as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return None;
+        }
         let text = i18n::f(
             &lang,
             "uninstallConfirm",
             &[&cfg.program_name, &plan.install_dir.display().to_string()],
         );
-        if !ask(&text, &caption) {
+        let keep = i18n::f(&lang, "uninstallKeepsFiles", &[]);
+        if !ask(&format!("{text}\r\n\r\n{keep}"), &caption) {
             return None;
         }
         let data = super::existing_data_dirs(&cfg);

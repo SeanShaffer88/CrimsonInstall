@@ -1,4 +1,4 @@
-# QUALITY.md — CrimsonInstall v0.16.0
+# QUALITY.md — CrimsonInstall v0.16.1
 
 Honest self-assessment. Claims are labelled Verified / Partially Verified /
 Unverified; nothing here inflates past the evidence.
@@ -160,8 +160,11 @@ committed for the gnullvm test run — it was provided purely via environment va
 - Sample payload is a `.bat` demo, by design (see README).
 - Cancel is checked between files and mid-file (1 MiB chunks); a
   multi-hundred-MB single file can still take up to one chunk to stop.
-- The uninstaller removes the install folder's contents; user data a
-  program created elsewhere is the program's own responsibility.
+- Uninstall removes paths in a verified install record and installer
+  bookkeeping. It keeps untracked files, including optional logs written
+  by older installers. It refuses a missing, invalid, or moved record
+  and does not follow links or junctions inside the install tree.
+  This does not change the separate, explicit data cleanup option.
 - Binaries are unsigned, per SEAN's standing rule (no signing unless
   required). The update channel therefore verifies downloads by SHA-256
   over HTTPS only; signed manifests are not available without a
@@ -173,6 +176,6 @@ committed for the gnullvm test run — it was provided purely via environment va
   carry the full payload (deliberate — keeps the bundle format simple).
 - Registry/shortcut removal on uninstall is tracked per association, not
   per component (deferred — components share the app-level entries).
-- Uninstall is transactional for the registry; files already deleted
-  cannot be undeleted, so a mid-sweep failure restores the registry and
+- Uninstall is transactional for file association registry changes;
+  files already deleted cannot be undeleted, so a failure restores associations and
   reports the error rather than pretending success.

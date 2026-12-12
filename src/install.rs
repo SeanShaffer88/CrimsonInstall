@@ -1,6 +1,9 @@
 //! Install operations. Every install/uninstall capability lives here as a
 //! testable operation first; the GUI and the CLI are thin surfaces over it.
 
+use crate::uninstall_files::{
+    is_link, local_relative_path, regular_directory, regular_file, verified_record,
+};
 use crate::{
     build_install_plan_from_entries, build_uninstall_plan, capture_association_records,
     classify_target, compare_versions, install_json_lang, long_path_warnings, parse_install_json,
@@ -8,6 +11,7 @@ use crate::{
     InstallPlan, InstalledRecord, InstallerConfig, RegistryStore, Scope, TargetState,
     UninstallPlan,
 };
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -384,6 +388,13 @@ pub fn acquire_lock(dir: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&path)?;
+            if is_link(&meta) || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid installer lock",
+                ));
+            }
             let pid: u32 = fs::read_to_string(&path)
                 .ok()
                 .and_then(|t| t.trim().parse().ok())
@@ -916,16 +927,38 @@ pub fn perform_uninstall_store(
     let plan = uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir);
     let dir = plan.install_dir.clone();
     log.line(&format!("uninstall dir: {}", dir.display()));
-    let lang = fs::read_to_string(dir.join("install.json"))
-        .ok()
-        .and_then(|t| parse_install_json(&t))
-        .and_then(|r| r.language)
-        .unwrap_or_else(|| "en".to_string());
     let all = vec![true; cfg.post_install.len()];
-    if !dry_run {
-        if dir.exists() {
-            acquire_lock(&dir)?;
+    if dry_run {
+        return Ok(dir);
+    }
+    let fail_record = || {
+        io::Error::new(
+        io::ErrorKind::InvalidData,
+        "cannot verify installed files; use Setup to repair this installation before removing it",
+    )
+    };
+    {
+        if !plan.has_record {
+            return Err(fail_record());
         }
+        regular_directory(&dir)?;
+        acquire_lock(&dir)?;
+        let Some(record) = verified_record(cfg, &dir) else {
+            release_lock(&dir);
+            return Err(fail_record());
+        };
+        let effective_scope = if plan.registry_root == "HKLM" {
+            Scope::System
+        } else {
+            Scope::User
+        };
+        // Do not use the preview if the installed record changed before locking.
+        let current_plan = uninstall_plan(cfg, scope, local_app_data, program_files, custom_dir);
+        if current_plan != plan {
+            release_lock(&dir);
+            return Err(fail_record());
+        }
+        let lang = record.language.unwrap_or_else(|| "en".to_string());
         // The removal steps run as one transaction: every registry
         // mutation goes through a journal, so if any step fails the
         // registry is restored to its pre-uninstall state instead of
@@ -958,21 +991,8 @@ pub fn perform_uninstall_store(
             for f in &pre {
                 log.line(f);
             }
-            platform::before_file_removal(cfg, scope, &dir, &plan);
-            if dir.exists() {
-                // Remove everything except a running Uninstall.exe copy,
-                // which the platform layer schedules for deletion on exit.
-                let rd = fs::read_dir(&dir)?;
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        let _ = fs::remove_dir_all(&p);
-                    } else if p.file_name().map(|n| n != "Uninstall.exe").unwrap_or(true) {
-                        let _ = fs::remove_file(&p);
-                    }
-                }
-                let _ = fs::remove_dir(&dir);
-            }
+            remove_owned_payload(&dir, &plan.files, log)?;
+            platform::after_file_removal(cfg, effective_scope, &dir, &plan);
             Ok(())
         };
         let mut fallback_store = platform::registry_store();
@@ -992,8 +1012,6 @@ pub fn perform_uninstall_store(
             ));
             return Err(e);
         }
-    }
-    if !dry_run {
         let post = run_tasks(
             cfg,
             crate::TaskPhase::PostUninstall,
@@ -1009,17 +1027,83 @@ pub fn perform_uninstall_store(
         for f in &post {
             log.line(f);
         }
-    }
-    if !dry_run {
         release_lock(&dir);
+        // No directory sweep. If documents or other unowned files remain,
+        // Windows refuses to remove the directory and they stay in place.
+        let _ = fs::remove_dir(&dir);
     }
     log.line("uninstall complete");
     Ok(dir)
 }
 
-/// Copy the session log into the install folder (`install.log`) so it
-/// lives next to the program it describes. Uninstall sweeps the whole
-/// folder, so nothing lingers after removal.
+/// Remove only files whose paths were written to the verified record. The
+/// list is validated before touching any payload. Check again on deletion in
+/// case a path was replaced while the uninstaller was running.
+fn remove_owned_payload(dir: &Path, recorded: &[String], log: &mut InstallLog) -> io::Result<()> {
+    let mut files = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for name in recorded {
+        let rel = local_relative_path(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid installed path"))?;
+        if [LOCK_NAME, "install.json", "Uninstall.exe"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        {
+            continue;
+        }
+        let file = dir.join(rel);
+        regular_file(&file)?;
+        for parent in file.ancestors().skip(1).take_while(|p| *p != dir) {
+            parents.insert(parent.to_path_buf());
+        }
+        files.insert(file);
+    }
+    let marker = dir.join("install.json");
+    let remover = dir.join("Uninstall.exe");
+    if !regular_file(&marker)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "installer record disappeared",
+        ));
+    }
+    regular_file(&remover)?;
+    for file in files {
+        if regular_file(&file)? {
+            fs::remove_file(&file)?;
+            log.line(&format!("removed {}", file.display()));
+        }
+    }
+    if regular_file(&remover)? {
+        if let Err(error) = fs::remove_file(&remover) {
+            #[cfg(windows)]
+            if std::env::current_exe()
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .is_some_and(|path| fs::canonicalize(&remover).is_ok_and(|target| target == path))
+            {
+                crate::win::schedule_self_delete(&remover);
+            } else {
+                return Err(error);
+            }
+            #[cfg(not(windows))]
+            return Err(error);
+        }
+    }
+    if regular_file(&marker)? {
+        fs::remove_file(marker)?;
+    }
+    // Reverse order processes the deeper paths first. Do not remove a
+    // directory that contains even one untracked file or has become a link.
+    for parent in parents.into_iter().rev() {
+        if regular_directory(&parent).is_ok() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    Ok(())
+}
+
+/// Copy the session log into the install folder (`install.log`). Because
+/// older records do not track an optional log, uninstall leaves it alone.
 pub fn copy_log_to_install_dir(log: &InstallLog, dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let dest = dir.join("install.log");
@@ -1121,17 +1205,25 @@ pub mod platform {
         win::assoc_changed();
     }
 
-    pub fn before_file_removal(
+    pub fn after_file_removal(
         cfg: &InstallerConfig,
         scope: Scope,
-        dir: &Path,
+        _dir: &Path,
         plan: &UninstallPlan,
     ) {
-        // Desktop links: every recorded shortcut name.
-        if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
-            for name in &plan.shortcut_names {
-                let _ = fs::remove_file(desk.join(format!("{name}.lnk")));
+        fn remove_shortcuts(folder: &Path, names: &[String]) {
+            for name in names {
+                let link = format!("{name}.lnk");
+                if local_relative_path(&link).is_some_and(|p| p.components().count() == 1) {
+                    let target = folder.join(link);
+                    if regular_file(&target).unwrap_or(false) {
+                        let _ = fs::remove_file(target);
+                    }
+                }
             }
+        }
+        if let Some(desk) = win::known_folder_path(win::FOLDERID_DESKTOP) {
+            remove_shortcuts(&desk, &plan.shortcut_names);
         }
         let base = if scope == Scope::System {
             win::known_folder_path(win::FOLDERID_COMMON_PROGRAMS)
@@ -1139,11 +1231,18 @@ pub mod platform {
             win::known_folder_path(win::FOLDERID_PROGRAMS)
         };
         if let Some(programs) = base {
-            let _ = fs::remove_dir_all(programs.join(&cfg.program_name));
+            if let Some(name) =
+                local_relative_path(&cfg.program_name).filter(|p| p.components().count() == 1)
+            {
+                let folder = programs.join(name);
+                if regular_directory(&folder).is_ok() {
+                    remove_shortcuts(&folder, &plan.shortcut_names);
+                    let _ = fs::remove_dir(folder);
+                }
+            }
         }
         let _ = win::delete_run_value(&cfg.program_name);
         let _ = win::unregister_uninstall(cfg, scope);
-        win::schedule_self_delete(&dir.join("Uninstall.exe"));
     }
 }
 
@@ -1163,7 +1262,7 @@ pub mod platform {
         None
     }
     pub fn assoc_changed() {}
-    pub fn before_file_removal(
+    pub fn after_file_removal(
         _cfg: &InstallerConfig,
         _scope: Scope,
         _dir: &Path,

@@ -2924,6 +2924,8 @@ pub fn space_ok(total_payload_bytes: u64, free_bytes: u64) -> bool {
 
 // ------------------------------------------------------- uninstall plan
 
+mod uninstall_files;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledRecord {
     pub program_name: String,
@@ -3234,9 +3236,7 @@ pub fn build_uninstall_plan(
     } else {
         "HKCU"
     };
-    let record = std::fs::read_to_string(dir.join("install.json"))
-        .ok()
-        .and_then(|t| parse_install_json(&t));
+    let record = uninstall_files::verified_record(cfg, &dir);
     match record {
         Some(rec) => UninstallPlan {
             install_dir: dir,
@@ -3244,7 +3244,11 @@ pub fn build_uninstall_plan(
             files: rec.files,
             shortcut_names: rec.shortcut_names,
             registry_key: uninstall_key_path(&rec.program_name),
-            registry_root: root,
+            registry_root: if Scope::parse(&rec.scope) == Some(Scope::System) {
+                "HKLM"
+            } else {
+                "HKCU"
+            },
             run_entry: if rec.autostart {
                 Some(rec.program_name.clone())
             } else {
@@ -3302,15 +3306,15 @@ pub fn uninstall_plan_text(plan: &UninstallPlan) -> String {
     ));
     if plan.has_record {
         s.push_str(&format!(
-            "  - Install folder {} ({} recorded files, plus install.json and Uninstall.exe)\n",
-            plan.install_dir.display(),
-            plan.files.len()
-        ));
-    } else {
-        s.push_str(&format!(
-            "  - Install folder {} (no install.json found; the whole folder goes)\n",
+            "  - {} installed files in {}, plus the installer record and uninstaller\n",
+            plan.files.len(),
             plan.install_dir.display()
         ));
+    } else {
+        return format!(
+            "Cannot verify the installed files in {}. Uninstall will not remove files or settings. Use the app's Setup to repair its installation first.\n",
+            plan.install_dir.display()
+        );
     }
     for n in &plan.shortcut_names {
         s.push_str(&format!("  - Shortcut \"{n}\"\n"));
@@ -3352,7 +3356,7 @@ pub fn uninstall_plan_text(plan: &UninstallPlan) -> String {
             }
         }
     }
-    s.push_str("\nWill NOT be removed:\n  - Anything outside the install folder\n  - Your documents, settings, or data stored elsewhere\n");
+    s.push_str("\nWill NOT be removed:\n  - Files not listed as installed\n  - Your documents, settings, or data stored elsewhere\n");
     if !plan.associations.is_empty() {
         s.push_str("  - Any file association another program has claimed since install\n");
     }

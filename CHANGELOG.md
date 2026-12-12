@@ -5,6 +5,13 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-12
+
+- Uninstall removes the files that Setup installed. It keeps other files
+  in the install folder.
+- If the list of installed files is missing or cannot be read, Uninstall
+  stops without removing files. Use Setup to repair the app first.
+
 ## [0.16.0] - 2026-12-11
 
 - Setup keeps text and buttons in view at higher display scales. The
