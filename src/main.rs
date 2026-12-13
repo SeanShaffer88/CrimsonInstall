@@ -336,8 +336,14 @@ fn run_cli(cli: &Cli) -> ExitCode {
                     Some(&crimsoninstall::win::WinRegistry),
                     Some(&dir),
                 );
-                if let Some(reason) =
-                    crimsoninstall::install_scope::selection(&installs, opts.scope, &dir).refusal()
+                if let Some(reason) = crimsoninstall::install_scope::check(
+                    &cfg,
+                    &installs,
+                    Some(&crimsoninstall::win::WinRegistry),
+                    opts.scope,
+                    &dir,
+                )
+                .refusal()
                 {
                     if cli.json {
                         println!(
@@ -2645,7 +2651,13 @@ mod gui {
         let dir = PathBuf::from(get_text(GetDlgItem(hwnd, ID_EDIT_PATH)));
         let cfg = config::active().cfg.clone();
         let installs = known_installs(&cfg, Some(&dir));
-        let decision = install_scope::selection(&installs, current_scope(st), &dir);
+        let decision = install_scope::check(
+            &cfg,
+            &installs,
+            Some(&win::WinRegistry),
+            current_scope(st),
+            &dir,
+        );
         (installs, decision)
     }
 
@@ -2733,6 +2745,7 @@ mod gui {
         match decision {
             Selection::UseExisting => Some("scopeUseExisting"),
             Selection::Multiple => Some("scopeBlocked"),
+            Selection::Legacy => Some("scopeLegacy"),
             _ => None,
         }
     }
