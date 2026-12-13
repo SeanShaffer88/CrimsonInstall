@@ -191,6 +191,12 @@ pub fn serialize_config(cfg: &InstallerConfig) -> String {
             toml_string(&cfg.uninstall_remove)
         ));
     }
+    if !cfg.legacy_uninstall_keys.is_empty() {
+        s.push_str(&format!(
+            "legacy_uninstall_keys = {}\n",
+            toml_string(&cfg.legacy_uninstall_keys)
+        ));
+    }
     if !cfg.languages.is_empty() {
         s.push_str(&format!(
             "languages = {}

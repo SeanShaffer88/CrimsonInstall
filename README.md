@@ -256,7 +256,7 @@ project. Real projects put their real `.exe` in `payload/` and set
 
 ## Status
 
-v0.16.1. Uninstall keeps files that Setup did not install. If the
+v0.17.0. Uninstall keeps files that Setup did not install. If the
 installed-file list is missing or damaged, use Setup to repair the app.
 Setup scales its controls and text together and shows real install progress.
 The installer has been field-verified on a real Windows PC —

@@ -1,5 +1,5 @@
 use crimsoninstall::install::InstallOptions;
-use crimsoninstall::install_scope::{detect, selection, Selection};
+use crimsoninstall::install_scope::{check, detect, selection, Selection};
 use crimsoninstall::{
     install_json, parse_config, resolve_install_dir, InstallerConfig, MemoryRegistry, RegValue,
     RegistryStore, Scope,
@@ -245,4 +245,98 @@ fn install_engine_refuses_the_other_scope_even_with_force() {
         b"owned build"
     );
     assert!(!registry.has_values_under("HKLM", KEY));
+}
+
+const INNO: &str = "{3114132b-886c-4c1f-9e39-8d9cd4fa970d}}_is1";
+
+fn legacy_key(root: &str) -> String {
+    format!(r"{root}\{INNO}")
+}
+
+fn with_legacy(f: &mut Fixture) {
+    f.cfg.legacy_uninstall_keys = format!(" {INNO} ; ");
+}
+
+#[test]
+fn a_registered_older_installer_copy_blocks_every_scope_until_removed() {
+    for (hive, root) in [
+        (
+            "HKCU",
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            "HKLM",
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            "HKLM",
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        with_legacy(&mut f);
+        let mut reg = MemoryRegistry::default();
+        reg.set_value(
+            hive,
+            &legacy_key(root),
+            "UninstallString",
+            &RegValue::Sz("unins000.exe".into()),
+        );
+        for scope in [Scope::User, Scope::System] {
+            let found = check(&f.cfg, &[], Some(&reg), scope, &f.user);
+            assert_eq!(found, Selection::Legacy);
+            assert!(found.refusal().unwrap().contains("Uninstall"));
+        }
+    }
+}
+
+#[test]
+fn unlisted_or_absent_legacy_keys_do_not_block() {
+    let mut f = Fixture::new();
+    let mut reg = MemoryRegistry::default();
+    let key = legacy_key(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
+    reg.set_value("HKCU", &key, "UninstallString", &RegValue::Sz("u".into()));
+    // Not listed in the manifest.
+    assert_eq!(
+        check(&f.cfg, &[], Some(&reg), Scope::User, &f.user),
+        Selection::Fresh
+    );
+    with_legacy(&mut f);
+    reg.delete_tree("HKCU", &key);
+    assert_eq!(
+        check(&f.cfg, &[], Some(&reg), Scope::User, &f.user),
+        Selection::Fresh
+    );
+}
+
+#[test]
+fn an_owned_copy_still_updates_beside_a_leftover_legacy_entry() {
+    let mut f = Fixture::new();
+    with_legacy(&mut f);
+    f.make_record(Scope::User, &f.user);
+    let mut reg = MemoryRegistry::default();
+    reg.set_value(
+        "HKCU",
+        &legacy_key(r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        "UninstallString",
+        &RegValue::Sz("u".into()),
+    );
+    let found = detect(&f.cfg, &f.local, &f.pf, Some(&reg), Some(&f.user));
+    assert_eq!(
+        check(&f.cfg, &found, Some(&reg), Scope::User, &f.user),
+        Selection::Update
+    );
+}
+
+#[test]
+fn legacy_keys_survive_the_bundle_manifest_and_reject_paths() {
+    let cfg = parse_config(
+        "program_name = \"A\"\nexe_name = \"a.exe\"\nversion = \"1\"\nlegacy_uninstall_keys = \"Old_is1\"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.legacy_uninstall_keys, "Old_is1");
+    assert!(parse_config(
+        "program_name = \"A\"\nexe_name = \"a.exe\"\nversion = \"1\"\nlegacy_uninstall_keys = \"a\\\\b\"\n",
+    )
+    .is_err());
 }

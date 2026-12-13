@@ -212,6 +212,18 @@ const TABLE: &[Row] = &[
         "설치된 앱을 업데이트하거나, 설치 폴더 또는 범위를 바꾸기 전에 제거하세요.",
         "请更新已安装的副本，或在更改文件夹或安装范围前将其卸载。",
     ]),
+    ("scopeLegacy", [
+        "An older version of this app is installed. Uninstall it from Windows Settings, then run Setup again.",
+        "Hay una versión anterior de esta aplicación instalada. Desinstálela desde Configuración de Windows y vuelva a ejecutar el instalador.",
+        "Une ancienne version de cette application est installée. Désinstallez-la dans les Paramètres Windows, puis relancez l’installation.",
+        "Eine ältere Version dieser App ist installiert. Deinstallieren Sie sie in den Windows-Einstellungen und starten Sie das Setup erneut.",
+        "È installata una versione precedente di questa app. Disinstallala dalle Impostazioni di Windows, quindi riavvia il programma di installazione.",
+        "Uma versão antiga deste aplicativo está instalada. Desinstale-a nas Configurações do Windows e execute a instalação novamente.",
+        "Установлена старая версия приложения. Удалите её в параметрах Windows и запустите установку снова.",
+        "このアプリの古いバージョンがインストールされています。Windows の設定からアンインストールして、もう一度セットアップを実行してください。",
+        "이 앱의 이전 버전이 설치되어 있습니다. Windows 설정에서 제거한 후 설치 프로그램을 다시 실행하세요.",
+        "已安装此应用的旧版本。请在 Windows 设置中将其卸载，然后重新运行安装程序。",
+    ]),
     ("scopeLocked", [
         "To change the scope, uninstall this copy first.",
         "Para cambiar el tipo de instalación, desinstale primero esta copia.",

@@ -570,7 +570,9 @@ pub fn perform_install_full(
             store.as_deref(),
             Some(&dir),
         );
-        if let Some(reason) = crate::install_scope::selection(&installs, opts.scope, &dir).refusal()
+        if let Some(reason) =
+            crate::install_scope::check(cfg, &installs, store.as_deref(), opts.scope, &dir)
+                .refusal()
         {
             log.line(reason);
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));

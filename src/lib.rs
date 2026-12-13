@@ -365,6 +365,9 @@ pub struct InstallerConfig {
     /// `;`-separated files (`%VAR%` expanded) the program creates outside
     /// its folder, e.g. its own shortcuts; removed on every uninstall.
     pub uninstall_remove: String,
+    /// `;`-separated Uninstall key names written by an older installer
+    /// of this app. Setup refuses a new copy while one is registered.
+    pub legacy_uninstall_keys: String,
 }
 
 /// When a task runs. `[[post_install]]` entries are always PostInstall;
@@ -669,6 +672,7 @@ impl Default for InstallerConfig {
             close_running: false,
             data_dirs: String::new(),
             uninstall_remove: String::new(),
+            legacy_uninstall_keys: String::new(),
         }
     }
 }
@@ -1232,6 +1236,14 @@ pub fn parse_config(text: &str) -> Result<InstallerConfig, ConfigError> {
     }
     if let Some(v) = get("uninstall_remove") {
         cfg.uninstall_remove = v.clone();
+    }
+    if let Some(v) = get("legacy_uninstall_keys") {
+        if v.contains('\\') {
+            return Err(ConfigError(
+                "legacy_uninstall_keys takes Uninstall key names, not paths".to_string(),
+            ));
+        }
+        cfg.legacy_uninstall_keys = v.clone();
     }
     if let Some(v) = get("languages") {
         for code in v.split(',').map(str::trim).filter(|c| !c.is_empty()) {

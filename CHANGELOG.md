@@ -5,6 +5,12 @@ Newest first.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-13
+
+- Setup can spot a copy installed by an older installer, such as Inno
+  Setup, when the app lists it in `legacy_uninstall_keys`. It asks you
+  to uninstall that copy first, so you do not end up with two.
+
 ## [0.16.1] - 2026-12-12
 
 - Uninstall removes the files that Setup installed. It keeps other files

@@ -342,6 +342,18 @@ A `pre_install` task that fails aborts the install before anything is
 written. `{install_dir}` and `{lang}` expand in verb params. `run`/`args`
 still work as in `[[post_install]]`; an entry needs `run` XOR `verb`.
 
+Replacing an older installer — since v0.17.0:
+
+```toml
+legacy_uninstall_keys = "{GUID}_is1"   # `;`-separated key names under
+                        # ...\CurrentVersion\Uninstall, not paths
+```
+
+While a listed key is registered (this account or the whole machine) and
+Setup owns no copy, every install is refused with uninstall-first
+guidance. `--force` does not bypass it. A copy Setup already installed
+keeps updating.
+
 Running copies, program data and stray files — since v0.10.0:
 
 ```toml
