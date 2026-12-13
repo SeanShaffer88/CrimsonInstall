@@ -5,6 +5,8 @@ Newest first.
 
 ## [Unreleased]
 
+- The default Setup icon shows a red C around a package. The small icon is easier to identify. Setup still uses your app icon when you specify one.
+
 ## [0.16.1] - 2026-12-12
 
 - Uninstall removes the files that Setup installed. It keeps other files
