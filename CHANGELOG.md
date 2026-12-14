@@ -1,9 +1,11 @@
 # Changelog
 
-All notable changes to CrimsonInstall, written for the people who use it.
+All notable changes to Crimstall, written for the people who use it.
 Newest first.
 
 ## [Unreleased]
+
+- The project uses the name Crimstall. The command and existing downloads keep their names, so build scripts do not need to change.
 
 ## [0.17.0] - 2026-12-13
 
