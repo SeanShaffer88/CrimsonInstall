@@ -1,6 +1,8 @@
-# CrimsonInstall
+# Crimstall
 
 Build a small Windows setup program from a reusable template.
+
+Crimstall is the new name for CrimsonInstall. The repository, `crimsoninstall` command, and published file names keep the old name for compatibility. Existing build scripts do not need to change.
 
 **On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
 
@@ -17,7 +19,7 @@ Start with the example if you want to package your own app. This is a developer 
 
 ## TL;DR
 
-CrimsonInstall is a reusable Windows installer for small tools. One
+Crimstall is a reusable Windows installer for small tools. One
 window, three steps: Welcome & License → Options → Progress → Done.
 It is written in Rust, uses only the `windows-sys` crate, and has no
 runtime dependencies.
