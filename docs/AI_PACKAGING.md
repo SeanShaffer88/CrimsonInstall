@@ -1,4 +1,4 @@
-# AI Packaging Contract — CrimsonInstall Packager Mode
+# AI Packaging Contract — Crimstall Packager Mode
 
 **Schema version: v0.6.0** (bundle format version 2; version 1 bundles
 remain readable). This document is the exact contract for an AI operator
